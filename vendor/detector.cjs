@@ -3,6 +3,7 @@
  * Détecte TOUS les formats GPS possibles avec système de scoring
  * @version 4.1.0
  */
+// simplicity-justified: analyseur à table de détecteurs ; la classe regroupe une quarantaine de méthodes courtes, une par format reconnu.
 
 class InputDetector {
     constructor() {
@@ -34,6 +35,8 @@ class InputDetector {
             { name: 'ddm', handler: this.detectDDM, priority: 70 },
             { name: 'dms_spaces', handler: this.detectDMSSpaces, priority: 72 },
             { name: 'dms_ddm_separated', handler: this.detectSeparatedDegrees, priority: 71 },
+            { name: 'hemisphere_first', handler: this.detectHemisphereFirst, priority: 68 },
+            { name: 'hemisphere_words', handler: this.detectHemisphereWords, priority: 60 },
             { name: 'single_axis_guard', handler: this.detectSingleAxis, priority: 71 },
             { name: 'decimal_with_direction', handler: this.detectDecimalWithDirection, priority: 65 },
 
@@ -143,6 +146,7 @@ class InputDetector {
             .replace(/[\u2033\u201D]/g, '"')                // double prime, right double quote → guillemet
             .replace(/[\u2018]/g, "'")                      // left single quote → apostrophe
             .replace(/[\u201C]/g, '"')                      // left double quote → guillemet
+            .replace(/(\d)\s*''/g, '$1"')                    // deux apostrophes après un nombre (30.2'') → secondes
             .replace(/\u00B0/g, '°')                        // degree sign normalization
             // Normaliser les espaces
             .replace(/\s+/g, ' ')
@@ -160,9 +164,9 @@ class InputDetector {
         if (!original.startsWith('waze://')) return null;
 
         const patterns = [
-            /ll=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i,
-            /lat=(-?\d+\.?\d*).*lon=(-?\d+\.?\d*)/i,
-            /q=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i
+            /ll=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i,
+            /lat=(-?\d+(?:\.\d*)?)(?!\d).*lon=(-?\d+(?:\.\d*)?)/i,
+            /q=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i
         ];
 
         for (const pattern of patterns) {
@@ -195,8 +199,8 @@ class InputDetector {
 
         // Pattern spécial pour livemap et editor (lat/lon séparés)
         if (normalized.includes('livemap') || normalized.includes('editor')) {
-            const latMatch = normalized.match(/lat=(-?\d+\.?\d*)/i);
-            const lonMatch = normalized.match(/lon=(-?\d+\.?\d*)/i);
+            const latMatch = normalized.match(/lat=(-?\d+(?:\.\d*)?)/i);
+            const lonMatch = normalized.match(/lon=(-?\d+(?:\.\d*)?)/i);
 
             if (latMatch && lonMatch) {
                 const lat = parseFloat(latMatch[1]);
@@ -218,10 +222,10 @@ class InputDetector {
 
         // Patterns standards
         const patterns = [
-            { regex: /ll=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'waze_ll' },
-            { regex: /q=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'waze_q' },
-            { regex: /navigate.*?(-?\d+\.?\d*)[,+](-?\d+\.?\d*)/i, name: 'waze_navigate' },
-            { regex: /lat=(-?\d+\.?\d*).*lon=(-?\d+\.?\d*)/i, name: 'waze_lat_lon' }
+            { regex: /ll=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'waze_ll' },
+            { regex: /q=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'waze_q' },
+            { regex: /navigate(?:.*?\D)??(-?\d+(?:\.\d*)?)[,+](-?\d+(?:\.\d*)?)/i, name: 'waze_navigate' },
+            { regex: /lat=(-?\d+(?:\.\d*)?)(?!\d).*lon=(-?\d+(?:\.\d*)?)/i, name: 'waze_lat_lon' }
         ];
 
         for (const {regex, name} of patterns) {
@@ -257,10 +261,10 @@ class InputDetector {
         if (!m) return null;
         const etapes = m[1].split('/').filter(e => e && !e.startsWith('@') && !e.startsWith('data='));
         const derniere = etapes[etapes.length - 1] || '';
-        const c = derniere.match(/^(-?\d+\.?\d*),\s*(-?\d+\.?\d*)$/);
+        const c = derniere.match(/^(-?\d+(?:\.\d*)?),\s*(-?\d+(?:\.\d*)?)$/);
         if (c && this.isValidCoordinate(+c[1], +c[2])) return { lat: +c[1], lng: +c[2], type: 'google_dir' };
         if (!derniere) return null;
-        const paires = [...normalized.matchAll(/!1d(-?\d+\.?\d*)!2d(-?\d+\.?\d*)/gi)];
+        const paires = [...normalized.matchAll(/!1d(-?\d+(?:\.\d*)?)!2d(-?\d+(?:\.\d*)?)/gi)];
         const p = paires[paires.length - 1];
         if (p && this.isValidCoordinate(+p[2], +p[1])) return { lat: +p[2], lng: +p[1], type: 'google_dir_data' };
         return null;
@@ -281,18 +285,18 @@ class InputDetector {
 
         const patterns = [
             // Ordre (05/12/2026) : l'épingle (!3d!4d) avant le centre de la vue (@), l'arrivée avant le départ
-            { regex: /!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)/i, name: 'google_3d4d' },
-            { regex: /destination=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_destination' },
-            { regex: /daddr=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_daddr' },
-            { regex: /@(-?\d+\.?\d*),(-?\d+\.?\d*),/i, name: 'google_at_with_zoom' },
-            { regex: /@(-?\d+\.?\d*),(-?\d+\.?\d*)/i, name: 'google_at' },
-            { regex: /[?&]q=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_q' },
-            { regex: /[?&]query=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_query' },
-            { regex: /center=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_center' },
-            { regex: /ll=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_ll' },
-            { regex: /cbll=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_cbll' },
-            { regex: /saddr=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_saddr' },
-            { regex: /origin=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'google_origin' }
+            { regex: /!3d(-?\d+(?:\.\d*)?)!4d(-?\d+(?:\.\d*)?)/i, name: 'google_3d4d' },
+            { regex: /destination=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_destination' },
+            { regex: /daddr=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_daddr' },
+            { regex: /@(-?\d+(?:\.\d*)?),(-?\d+(?:\.\d*)?),/i, name: 'google_at_with_zoom' },
+            { regex: /@(-?\d+(?:\.\d*)?),(-?\d+(?:\.\d*)?)/i, name: 'google_at' },
+            { regex: /[?&]q=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_q' },
+            { regex: /[?&]query=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_query' },
+            { regex: /center=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_center' },
+            { regex: /ll=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_ll' },
+            { regex: /cbll=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_cbll' },
+            { regex: /saddr=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_saddr' },
+            { regex: /origin=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'google_origin' }
         ];
 
         for (const {regex, name} of patterns) {
@@ -325,11 +329,11 @@ class InputDetector {
         if (!normalized.includes('apple') && !normalized.includes('maps.apple')) return null;
 
         const patterns = [
-            { regex: /ll=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'apple_ll' },
-            { regex: /[?&]q=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'apple_q' },
-            { regex: /address=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'apple_address' },
-            { regex: /daddr=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'apple_daddr' },
-            { regex: /saddr=(-?\d+\.?\d*)[,+%2C](-?\d+\.?\d*)/i, name: 'apple_saddr' }
+            { regex: /ll=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'apple_ll' },
+            { regex: /[?&]q=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'apple_q' },
+            { regex: /address=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'apple_address' },
+            { regex: /daddr=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'apple_daddr' },
+            { regex: /saddr=(-?\d+(?:\.\d*)?)[,+%2C](-?\d+(?:\.\d*)?)/i, name: 'apple_saddr' }
         ];
 
         for (const {regex, name} of patterns) {
@@ -529,7 +533,7 @@ class InputDetector {
      * GeoURI (RFC 5870)
      */
     detectGeoURI(normalized, original) {
-        const pattern = /geo:(-?\d+\.?\d*),(-?\d+\.?\d*)(?:,(-?\d+\.?\d*))?(?:\?.*)?/i;
+        const pattern = /geo:(-?\d+(?:\.\d*)?),(-?\d+(?:\.\d*)?)(?:,(-?\d+(?:\.\d*)?))?(?:\?.*)?/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -592,7 +596,7 @@ class InputDetector {
      * DMS complet (48°51'30.24"N 2°17'40.20"E)
      */
     detectDMSFull(normalized, original) {
-        const pattern = /(\d+)°\s*(\d+)'\s*([\d.]+)"?\s*([NS])[,\s]+(\d+)°\s*(\d+)'\s*([\d.]+)"?\s*([EOW])/i;
+        const pattern = /(?:^|\D)(\d+)°\s*(\d+)'\s*([\d.]+)"?\s*([NS])[,\s]+(\d+)°\s*(\d+)'\s*([\d.]+)"?\s*([EOW])/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -628,7 +632,7 @@ class InputDetector {
      * DMS avec préfixe (N48°51'30.24" E2°17'40.20")
      */
     detectDMSPrefix(normalized, original) {
-        const pattern = /([NS])\s*(\d+)°\s*(\d+)'\s*([\d.]+)"?[,\s]+([EOW])\s*(\d+)°\s*(\d+)'\s*([\d.]+)"?/i;
+        const pattern = /([NS])\s*(\d+)°\s*(\d+)'\s*([\d.]+)"?[,\s]*([EOW])\s*(\d+)°\s*(\d+)'\s*([\d.]+)"?/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -664,7 +668,7 @@ class InputDetector {
      * DMS sans secondes (51°30'N 0°7'W)
      */
     detectDMSNoSeconds(normalized, original) {
-        const pattern = /(\d+)°\s*(\d+)'\s*([NS])[,\s]+(\d+)°\s*(\d+)'\s*([EOW])/i;
+        const pattern = /(?:^|\D)(\d+)°\s*(\d+)'\s*([NS])[,\s]+(\d+)°\s*(\d+)'\s*([EOW])/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -700,7 +704,7 @@ class InputDetector {
      * Degrés décimaux minutes (48°51.5024'N 2°17.6700'E)
      */
     detectDDM(normalized, original) {
-        const pattern = /(\d+)°\s*([\d.]+)'\s*([NS])[,\s]+(\d+)°\s*([\d.]+)'\s*([EOW])/i;
+        const pattern = /(?:^|\D)(\d+)°\s*([\d.]+)'\s*([NS])[,\s]+(\d+)°\s*([\d.]+)'\s*([EOW])/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -736,7 +740,7 @@ class InputDetector {
      * DMS with spaces instead of symbols (48 51 30.24 N 2 17 40.20 E)
      */
     detectDMSSpaces(normalized, original) {
-        const pattern = /(\d+)\s+(\d+)\s+([\d.]+)\s*([NS])\s*,?\s*(\d+)\s+(\d+)\s+([\d.]+)\s*([EOW])/i;
+        const pattern = /(?:^|\D)(\d+)\s+(\d+)\s+([\d.]+)\s*([NS])\s*,?\s*(\d+)\s+(\d+)\s+([\d.]+)\s*([EOW])/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -754,7 +758,7 @@ class InputDetector {
      * Décimal avec direction (33.89747°N 6.99057°W)
      */
     detectDecimalWithDirection(normalized, original) {
-        const pattern = /([\d.]+)°?\s*([NS])[,\s]+([\d.]+)°?\s*([EOW])/i;
+        const pattern = /(?:^|[^\d.])([\d.]+)°?\s*([NS])[,\s]+([\d.]+)°?\s*([EOW])/i;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -934,10 +938,138 @@ class InputDetector {
     }
 
     /**
+     * Lettre d'hémisphère AVANT le nombre, en décimal, DDM ou DMS, avec ou sans espaces et symboles :
+     * "S33.5 W70.5", "S 33.5, W 70.5", "S33 W70", "N 48°51.5' E 2°17.7'", "S 33° 52.1' W 70° 30.5'".
+     * Entrée entière, une lettre N/S pour la latitude et une lettre E/W/O pour la longitude (dans un ordre ou l'autre).
+     */
+    detectHemisphereFirst(normalized, original) {
+        const axis = `([NSEWO])\\s*(\\d{1,3}(?:\\.\\d+)?)(?!\\d)\\s*°?(?:\\s*(\\d{1,2}(?:\\.\\d+)?)(?!\\d)\\s*['′]?(?:\\s*(\\d{1,2}(?:\\.\\d+)?)(?!\\d)\\s*["″]?)?)?`;
+        const m = normalized.trim().match(new RegExp(`^${axis}[\\s,;]*${axis}$`, 'i'));
+        if (!m) return null;
+
+        const a = this.axisLetterFirst(m[1], m[2], m[3], m[4]);
+        const b = this.axisLetterFirst(m[5], m[6], m[7], m[8]);
+        if (!a || !b || a.isLat === b.isLat) return null;
+        const lat = a.isLat ? a.value : b.value;
+        const lng = a.isLat ? b.value : a.value;
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || !this.isValidCoordinate(lat, lng)) return null;
+
+        return { success: true, lat, lng, type: 'hemisphere_first', confidence: 8, original };
+    }
+
+    /** Un axe lettre en tête : degrés décimaux, ou degrés entiers + minutes (décimales), ou + secondes. */
+    axisLetterFirst(letter, deg, min, sec) {
+        if (min !== undefined && deg.includes('.')) return null;
+        if (sec !== undefined && min.includes('.')) return null;
+        const minutes = min === undefined ? 0 : parseFloat(min);
+        const seconds = sec === undefined ? 0 : parseFloat(sec);
+        if (minutes >= 60 || seconds >= 60) return null;
+        const dir = letter.toUpperCase();
+        return { isLat: dir === 'N' || dir === 'S', value: this.dmsToDecimal(parseFloat(deg), minutes, seconds, dir) };
+    }
+
+    /**
+     * Deux blocs « hémisphère + nombres », la lettre ou le mot avant ou après les nombres, dans l'ordre qu'on veut :
+     * "Sud 33.5, Ouest 70.5", "South 33.5, West 70.5", "Lat 33.5S Lon 70.5W", "70.5W 33.5S", "Nord 48.8584 Est 2.2945".
+     * Les étiquettes lat/lng/lon/long/latitude/longitude sont ignorées ; tout autre mot refuse l'entrée.
+     * Exactement deux blocs, un pour la latitude (N/S) et un pour la longitude (E/W/O) ; pas de saut de nombre.
+     */
+    detectHemisphereWords(normalized, original) {
+        const text = this.stripAltitude(normalized).trim();
+        if (text.length > 200 || !/\d/.test(text)) return null;
+        const blocks = this.hemisphereBlocks(text);
+        if (!blocks || blocks.length !== 2) return null;
+
+        const axes = blocks.map(b => this.axisLetterFirst(b.hemi, b.nums[0], b.nums[1], b.nums[2]));
+        if (axes.some(a => !a) || axes[0].isLat === axes[1].isLat) return null;
+        const lat = axes.find(a => a.isLat).value;
+        const lng = axes.find(a => !a.isLat).value;
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || !this.isValidCoordinate(lat, lng)) return null;
+
+        return { success: true, lat, lng, type: 'hemisphere_words', confidence: 8, original };
+    }
+
+    /** Découpe en blocs { hemi, nums } (1 à 3 nombres chacun) ; null si un mot est inconnu ou un bloc incomplet. */
+    hemisphereBlocks(text) {
+        const WORDS = { n: 'N', nord: 'N', north: 'N', s: 'S', sud: 'S', south: 'S',
+            e: 'E', est: 'E', east: 'E', w: 'W', o: 'W', ouest: 'W', west: 'W' };
+        const LABELS = ['lat', 'latitude', 'lng', 'lon', 'long', 'longitude'];
+        const token = /(\p{L}+)|(\d+(?:\.\d+)?)|[°º'"]|[,;:=\s]+/uy;
+        const blocks = [];
+        let cur = null;
+        for (let pos = 0; pos < text.length;) {
+            token.lastIndex = pos;
+            const m = token.exec(text);
+            if (!m) return null;
+            pos = token.lastIndex;
+            if (m[1] !== undefined) {
+                const word = m[1].toLowerCase();
+                if (LABELS.includes(word)) continue;
+                const hemi = WORDS[word];
+                if (!hemi) return null;
+                if (cur && !cur.hemi && cur.nums.length) { cur.hemi = hemi; cur.closed = true; continue; }
+                cur = { hemi, nums: [], closed: false };
+                blocks.push(cur);
+            } else if (m[2] !== undefined) {
+                if (!cur || cur.closed) { cur = { hemi: null, nums: [], closed: false }; blocks.push(cur); }
+                cur.nums.push(m[2]);
+            }
+        }
+        return blocks.every(b => b.hemi && b.nums.length >= 1 && b.nums.length <= 3) ? blocks : null;
+    }
+
+    /**
+     * Retire une altitude écrite après la position ("48.8584, 2.2945, alt 35", "..., 35 m") : elle ne fait pas partie
+     * du point. Seulement quand deux nombres la précèdent, jamais un nombre de la paire.
+     */
+    stripAltitude(text) {
+        if (text.length > 200) return text; // une position écrite ne fait pas 200 caractères : pas de travail inutile
+        const unit = '(?:m|mètres?|metres?|meters?)';
+        const patterns = [
+            new RegExp(`[,;\\s]+(?:alt(?:itude)?|elev(?:ation)?|[ée]l[ée]vation)\\.?\\s*[:=]?\\s*-?\\d+(?:[.,]\\d+)?\\s*${unit}?(?![\\p{L}\\d])`, 'giu'),
+            new RegExp(`[,;\\s]+-?\\d+(?:[.,]\\d+)?\\s*${unit}(?![\\p{L}\\d])`, 'giu')
+        ];
+        let out = text;
+        for (const re of patterns) {
+            out = out.replace(re, (m, off, whole) => ((whole.slice(0, off).match(/\d+(?:[.,]\d+)?/g) || []).length >= 2 ? '' : m));
+        }
+        return out;
+    }
+
+    /** Un morceau du décimal standard = exactement un nombre (virgule ou point décimal, ponctuation finale tolérée). */
+    isPlainNumberPart(part) {
+        return /^\s*-?(?:\d+(?:[.,]\d*)?|[.,]\d+)[.,]?\s*$/.test(part);
+    }
+
+    /**
+     * Le décimal standard perdrait le signe ou les minutes : lettre d'hémisphère collée ou adjacente à un
+     * nombre ("S33.5 W70.5", "48.5 S"), minutes ou secondes (' ou "), ou deux paires de nombres à décimale
+     * (deux points dans une même saisie). Ces entrées ne donnent jamais un point décimal brut.
+     */
+    isNotPlainDecimal(normalized) {
+        if (/(?:^|\P{L})[NSEWO]\s*[-+]?\.?\d|\d\s*[NSEWO](?!\p{L})/iu.test(normalized)) return true;
+        if (/(?:^|\P{L})(?:nord|north|sud|south|est|east|ouest|west)\s*[-+]?\.?\d|\d\s*(?:nord|north|sud|south|est|east|ouest|west)(?!\p{L})/iu.test(normalized)) return true;
+        if (/\d\s*['"]/.test(normalized)) return true;
+        return this.hasSeveralPairs(normalized);
+    }
+
+    /** Deux paires de nombres à décimale ("48.1234, 2.1234 et 47.1234, 1.1234") : deux points dans une saisie. */
+    hasSeveralPairs(normalized) {
+        return (normalized.match(/(?:^|\D)-?\d+\.\d+[,;\s]+-?\d+\.\d+/g) || []).length >= 2;
+    }
+
+    /**
      * Garde : une entrée qui ne contient qu'UN axe avec une direction ("N48 51.5", "48:51:30N",
      * "48.8584N") est incomplète. Erreur bloquante : ni faux point, ni envoi au géocodeur.
      */
     detectSingleAxis(normalized, original) {
+        // Un Plus Code coupé ("8FW4V75V+", "8FW4V75V", "8FW4+") contient des chiffres collés à des
+        // lettres : sans cette garde, le décimal standard en extrait deux nombres et donne un faux point.
+        const compact = normalized.trim();
+        if (/^[23456789CFGHJMPQRVWX]{2,8}\+?[23456789CFGHJMPQRVWX]?$/i.test(compact)
+            && /\d/.test(compact) && /[A-Z]/i.test(compact)) {
+            return { success: false, error: 'invalidPlusCode', blocking: true, type: 'incomplete', original };
+        }
         const pattern = /^([NSEWO])?\s*(\d{1,3}(?:\.\d+)?)((?:[:\s°'"]+\d{1,2}(?:\.\d+)?){0,2})[:\s°'"]*([NSEWO])?$/i;
         // Un nombre décimal seul ("48.8583", "-48.8583") est aussi une moitié de coordonnée.
         if (/^[+-]?\d{1,3}\.\d+$/.test(normalized.trim())) {
@@ -956,8 +1088,8 @@ class InputDetector {
      */
     detectDecimalExplicit(normalized, original) {
         const patterns = [
-            /lat(?:itude)?[:\s=]+(-?\d+\.?\d*)[,\s]+(?:lng|lon(?:gitude)?)[:\s=]+(-?\d+\.?\d*)/i,
-            /(?:lng|lon(?:gitude)?)[:\s=]+(-?\d+\.?\d*)[,\s]+lat(?:itude)?[:\s=]+(-?\d+\.?\d*)/i
+            /lat(?:itude)?[:\s=]+(-?\d+(?:\.\d*)?)[,\s]+(?:lng|lon(?:gitude)?)[:\s=]+(-?\d+(?:\.\d*)?)/i,
+            /(?:lng|lon(?:gitude)?)[:\s=]+(-?\d+(?:\.\d*)?)[,\s]+lat(?:itude)?[:\s=]+(-?\d+(?:\.\d*)?)/i
         ];
 
         for (const pattern of patterns) {
@@ -988,7 +1120,7 @@ class InputDetector {
      * Décimal avec @ (@48.8584,2.2945)
      */
     detectDecimalAtPrefix(normalized, original) {
-        const pattern = /@(-?\d+\.?\d*)[,\s]+(-?\d+\.?\d*)/;
+        const pattern = /@(-?\d+(?:\.\d*)?)[,\s]+(-?\d+(?:\.\d*)?)/;
         const match = normalized.match(pattern);
 
         if (match) {
@@ -1011,11 +1143,23 @@ class InputDetector {
     }
 
     /**
+     * Deux entiers sans décimale tirés d'une entrée qui contient encore des lettres ("9q9hvumn",
+     * "CC 12 34", "N48 51;;;;x") : ce sont des morceaux d'un code ou d'un texte, pas une coordonnée.
+     * Un vrai point écrit en décimal ("Tour Eiffel 48.8584, 2.2945") garde au moins une décimale.
+     */
+    isHalfReadIntegerPair(parts, normalized) {
+        return parts.every(p => /^[\s\d-]+$/.test(p)) && /\p{L}/u.test(normalized);
+    }
+
+    /**
      * Décimal standard (48.8584, 2.2945)
      */
     detectDecimalStandard(normalized, original) {
         // Nettoyer pour isoler les nombres
-        const cleaned = normalized.replace(/[^\d.,\-\s]/g, ' ').trim();
+        normalized = this.stripAltitude(normalized);
+        if (this.isNotPlainDecimal(normalized)) return null;
+        // Un tiret de mot ("Rendez-vous") n'est pas un signe moins : seul un tiret collé à un chiffre reste
+        const cleaned = normalized.replace(/[^\d.,\-\s]/g, ' ').replace(/-(?!\d)/g, ' ').trim();
 
         // Tous les séparateurs possibles
         const separators = [',', ';', '|', '/', '\t', '  ', ' '];
@@ -1023,11 +1167,12 @@ class InputDetector {
         for (const sep of separators) {
             const parts = cleaned.split(sep).filter(p => p.trim());
 
-            if (parts.length === 2) {
+            if (parts.length === 2 && parts.every(p => this.isPlainNumberPart(p))) {
                 const val1 = parseFloat(parts[0].replace(',', '.'));
                 const val2 = parseFloat(parts[1].replace(',', '.'));
 
                 if (!isNaN(val1) && !isNaN(val2)) {
+                    if (this.isHalfReadIntegerPair(parts, normalized)) return null;
                     // Essayer dans l'ordre normal
                     if (this.isValidCoordinate(val1, val2)) {
                         return {
@@ -1050,17 +1195,20 @@ class InputDetector {
      * Décimal inversé (2.2945, 48.8584) - lng, lat
      */
     detectDecimalInverted(normalized, original) {
-        const cleaned = normalized.replace(/[^\d.,\-\s]/g, ' ').trim();
+        normalized = this.stripAltitude(normalized);
+        if (this.isNotPlainDecimal(normalized)) return null;
+        const cleaned = normalized.replace(/[^\d.,\-\s]/g, ' ').replace(/-(?!\d)/g, ' ').trim();
         const separators = [',', ';', '|', '/', '\t', '  ', ' '];
 
         for (const sep of separators) {
             const parts = cleaned.split(sep).filter(p => p.trim());
 
-            if (parts.length === 2) {
+            if (parts.length === 2 && parts.every(p => this.isPlainNumberPart(p))) {
                 const val1 = parseFloat(parts[0].replace(',', '.'));
                 const val2 = parseFloat(parts[1].replace(',', '.'));
 
                 if (!isNaN(val1) && !isNaN(val2)) {
+                    if (this.isHalfReadIntegerPair(parts, normalized)) return null;
                     // Détecter inversion: si val1 > 90 (donc longitude) et val2 <= 90 (latitude)
                     if (Math.abs(val1) > 90 && Math.abs(val1) <= 180 && Math.abs(val2) <= 90) {
                         return {
@@ -1084,6 +1232,18 @@ class InputDetector {
      * Adresse texte (fallback)
      */
     detectAddress(normalized, original) {
+        // Des chiffres et des lettres collées, sans aucun mot ("CC 12 34", "N48 51;;;;x", "8FW4V75V+CCCCCCA") :
+        // ni coordonnée lisible ni adresse, donc une erreur plutôt qu'un envoi au géocodeur.
+        // Un token collé autour d'un « + » n'est pas un mot (Plus Code mal formé).
+        const sansCodes = normalized.split(' ').filter(t => !/[\p{L}\d]\+[\p{L}\d]/u.test(t)).join(' ');
+        if (/\d\D+\d/.test(normalized) && !/(?:^|[^\p{L}\d])\p{L}{3,}(?![\p{L}\d])/u.test(sansCodes)) {
+            return { success: false, error: 'NO_PATTERN_MATCH', type: null, original };
+        }
+        // Deux paires de nombres à décimale hors lien ("entre 48.1234, 2.1234 et 47.1234, 1.1234") : deux points dans
+        // une même saisie, on ne choisit pas à la place de l'utilisateur.
+        if (!/:\/\//.test(normalized) && this.hasSeveralPairs(normalized)) {
+            return { success: false, error: 'NO_PATTERN_MATCH', type: null, original };
+        }
         // Si ça contient des mots et au moins 3 caractères
         if (normalized.length >= 3 && /[\p{L}]/u.test(normalized)) {
             return {

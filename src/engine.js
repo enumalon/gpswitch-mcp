@@ -67,19 +67,11 @@ function shape(result) {
 
 // Guards for inputs the website engine misreads. Each one can go once the engine itself handles the case.
 
-// Cubic backtracking on a long run of digits (Waze patterns of vendor/detector.cjs): about 4 s at
-// 2,000 characters. No supported format has 31 digits in a row.
+// A long run of digits once took the Waze patterns of the engine about 4 s at 2,000 characters.
+// The engine no longer backtracks there; the cap stays, since no supported format has 31 digits in a row.
 const LONG_DIGIT_RUN = /\d{31}/;
 function decodedForGuard(input) {
   try { return decodeURIComponent(input); } catch { return input; }
-}
-
-// A malformed Plus Code ("8FW4V75V+", "8FW4V75V+CCCC") is read as two decimal numbers (8, 4).
-const PLUS_CODE_TOKEN = /^[23456789CFGHJMPQRVWX]*\+[23456789CFGHJMPQRVWX]*$/i;
-const WELL_FORMED_PLUS_CODE = /^[23456789CFGHJMPQRVWX]{2,8}\+[23456789CFGHJMPQRVWX]{2,3}$/i;
-function isMalformedPlusCode(input) {
-  const text = input.trim();
-  return PLUS_CODE_TOKEN.test(text) && !WELL_FORMED_PLUS_CODE.test(text);
 }
 
 // The engine takes text holding one clear decimal pair for a street address
@@ -89,7 +81,7 @@ const PAIR_IN_TEXT = /(?<![\d.])(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})(?!
 const LONE_HEMISPHERE_LETTER = /(?<![a-z])[NSEWO](?![a-z])/i;
 function pairInText(text) {
   const pairs = [...text.matchAll(PAIR_IN_TEXT)];
-  if (pairs.length !== 1 || LONE_HEMISPHERE_LETTER.test(text)) return null;
+  if (pairs.length !== 1 || LONE_HEMISPHERE_LETTER.test(text) || HEMISPHERE_WORD.test(text)) return null;
   return `${pairs[0][1]}, ${pairs[0][2]}`;
 }
 
@@ -135,6 +127,10 @@ function isStrayNumberPair(text, result) {
   return /[a-z]/i.test(text.replace(COORDINATE_WORDS, ''));
 }
 function misreadCode(text, result) {
+  // "N 48 E 2, 35": the number after the comma would be read as minutes.
+  if (String(result.type).startsWith('hemisphere_') && /\d\s*[,;]\s*-?\d/.test(text)) return 'AMBIGUOUS_NUMBERS';
+  // "S12E34W" is hemispheres, not a geohash.
+  if (result.type === 'geohash' && /^[\dnsew]+$/i.test(text.trim())) return 'HEMISPHERE_NOT_READ';
   if (!String(result.type).startsWith('decimal')) return null;
   if (hemisphereUnread(text, result.type)) return 'HEMISPHERE_NOT_READ';
   if (MINUTES_AFTER_NUMBER.test(text)) return 'MINUTES_NOT_READ';
@@ -148,15 +144,31 @@ function refusalCode(input) {
   if (input.length > MAX_INPUT_LENGTH) return 'INPUT_TOO_LONG';
   if (!input.trim()) return 'INPUT_EMPTY';
   if (LONG_DIGIT_RUN.test(decodedForGuard(input))) return 'DETECTION_FAILED';
-  if (isMalformedPlusCode(input)) return 'invalidPlusCode';
   return null;
 }
 
-// The engine flags every Google link without a position as "short"; only a real short link,
-// alone or inside a sentence, is sent on to expand_map_link.
+// The engine flags a Google link without a position as "short", and finds no pattern in another one
+// or in a text holding two positions. Only a real short link, alone or inside a sentence, is sent on
+// to expand_map_link.
 const SHORT_LINK_IN_TEXT = /(?:^|[^\w.-])(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.page)\//i;
+const LINK = /^\s*https?:\/\//i;
+
+// Text the engine could not read at all: says why when the reason is clear, otherwise null.
+// "2.2945 Est 48.8584", "48.85, 2.29 S": a hemisphere it could not place. "A6 48.8, 2.3",
+// "Point 4: 0.5, 0.5": a decimal pair among other numbers.
+function unreadCode(text) {
+  if (LINK.test(text)) return 'LINK_WITHOUT_POSITION';
+  if ([...text.matchAll(PAIR_IN_TEXT)].length > 1) return 'SEVERAL_POSITIONS';
+  const decimals = (text.match(DECIMAL_NUMBER) || []).length;
+  const hemisphere = HEMISPHERE_WORD.test(text) || LONE_HEMISPHERE_LETTER.test(text);
+  if (decimals >= 2 && hemisphere) return 'HEMISPHERE_NOT_READ';
+  const numbers = (text.match(NUMBER_IN_TEXT) || []).length;
+  return numbers > 2 && decimals > 0 ? 'AMBIGUOUS_NUMBERS' : null;
+}
+
 function errorCode(error, input) {
   const code = error && error.message ? error.message : 'DETECTION_FAILED';
+  if (code === 'NO_PATTERN_MATCH') return unreadCode(input) || code;
   if (code !== 'SHORT_URL_DETECTED' || parseShortLink(input)) return code;
   return SHORT_LINK_IN_TEXT.test(input) ? code : 'LINK_WITHOUT_POSITION';
 }
@@ -165,11 +177,12 @@ function errorCode(error, input) {
 async function readPosition(text) {
   const result = await new GPSConverter().convert(text);
   if (!result.requiresGeocoding) return { result, text };
-  if (/^\s*https?:\/\//i.test(text)) throw new Error('LINK_WITHOUT_POSITION');
+  if (LINK.test(text)) throw new Error('LINK_WITHOUT_POSITION');
   const pair = pairInText(text);
   const fromPair = pair ? await new GPSConverter().convert(pair) : null;
-  if (!fromPair || fromPair.requiresGeocoding) throw new Error('ADDRESS_NOT_SUPPORTED');
-  return { result: fromPair, text: pair };
+  // The pair is judged within the whole text: in "Point 48 51.8584, 2.2945", 51.8584 is minutes.
+  if (fromPair && !fromPair.requiresGeocoding && isCleanPair(text, fromPair)) return { result: fromPair, text: pair };
+  throw new Error(unreadCode(text) || 'ADDRESS_NOT_SUPPORTED');
 }
 
 /** Converts a map link or coordinates. Never throws, never touches the network. */

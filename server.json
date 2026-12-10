@@ -3,14 +3,18 @@
   "name": "com.enumalon/gpswitch",
   "title": "GPSwitch",
   "description": "Turn any map link or GPS coordinates into Google Maps, Waze and Apple Maps links, on your machine.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://gpswitch.app",
+  "repository": {
+    "url": "https://github.com/enumalon/gpswitch-mcp",
+    "source": "github"
+  },
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@enumalon/gpswitch-mcp",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "transport": {
         "type": "stdio"
       }

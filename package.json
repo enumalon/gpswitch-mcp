@@ -1,6 +1,6 @@
 {
   "name": "@enumalon/gpswitch-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Turn any map link or GPS coordinates into Google Maps, Waze and Apple Maps links, plus DMS, UTM and Plus Code. Runs on your machine.",
   "mcpName": "com.enumalon/gpswitch",
   "type": "module",

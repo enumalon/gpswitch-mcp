@@ -44,19 +44,19 @@ test('errors are returned, never thrown', async () => {
   assert.equal((await convertLocation('https://maps.app.goo.gl/abc123')).error, 'SHORT_URL_DETECTED');
   assert.equal((await convertLocation('10 rue de Rivoli, Paris')).error, 'ADDRESS_NOT_SUPPORTED');
   assert.equal((await convertLocation('V75V+9Q')).error, 'shortPlusCode');
-  // The website engine reads these as decimal "8, 4" and "6, 6": the wrapper must refuse them.
+  // Malformed Plus Codes: an older engine read them as decimal "8, 4" and "6, 6".
   assert.equal((await convertLocation('8FW4V75V+')).error, 'invalidPlusCode');
   assert.equal((await convertLocation('6GCRPR6C+')).error, 'invalidPlusCode');
   assert.equal((await convertLocation(null)).error, 'INPUT_EMPTY');
 });
 
 test('text without coordinates never gives a false point', async () => {
-  // The website engine reads each of these as two whole numbers (8, 4 / 48, 51 / 31, 1 / 9, 9 / 12, 34).
-  for (const input of ['8FW4V75V', '8FW4V75V+CCCCCCA', 'N48 51;;;;x', '31U DQ 1 1 1 1 1 x', '9q9hvumn', 'CC 12 34']) {
+  // The website engine read several of these as two whole numbers (8, 4 / 48, 51 / 31, 1 / 12, 34).
+  for (const input of ['8FW4V75V', '8FW4V75V+CCCCCCA', 'N48 51;;;;x', '31U DQ 1 1 1 1 1 x', 'CC 12 34', 'dessert', 'tester']) {
     assert.equal((await convertLocation(input)).ok, false, input);
   }
-  // Whole numbers with coordinate words, and decimals inside a sentence, are still read.
-  for (const [input, lat, lng] of [['48, 2', 48, 2], ['48N 2E', 48, 2], ['Lat 48, Lon 2', 48, 2], ['meet at 48.8584, 2.2945 tomorrow', 48.8584, 2.2945]]) {
+  // Whole numbers with coordinate words, decimals inside a sentence and a geohash are read.
+  for (const [input, lat, lng] of [['48, 2', 48, 2], ['48N 2E', 48, 2], ['Lat 48, Lon 2', 48, 2], ['meet at 48.8584, 2.2945 tomorrow', 48.8584, 2.2945], ['9q9hvumn', 37.421923, -122.084026]]) {
     const r = await convertLocation(input);
     assert.deepEqual([r.latitude, r.longitude], [lat, lng], input);
   }
@@ -101,6 +101,18 @@ test('hemispheres keep their sign, wherever and however they are written', async
   // What cannot be matched safely is refused, never read without its sign.
   for (const input of ['2.2945 Est 48.8584', 'position 70.5W 33.5S', 'Sud 33.5 70.5', '48.85, 2.29 S']) {
     assert.equal((await convertLocation(input)).error, 'HEMISPHERE_NOT_READ', input);
+  }
+});
+
+test('a hemisphere written in words is never dropped', async () => {
+  for (const input of ['33.8688, 151.2093 Sud', '33.8688, 151.2093 South', 'Sud 33.8688, 151.2093', '48.8584, 2.2945 Ouest',
+    '40.7128, 74.0060 West', '34.6037, 58.3816 Sud Ouest', 'N 48 E 2, 35', 'S 33 W 70, 12', 'S12E34W']) {
+    assert.equal((await convertLocation(input)).ok, false, input);
+  }
+  for (const [input, lat, lng] of [['33.8688 Sud, 151.2093 Est', -33.8688, 151.2093], ['Sud 33.5, Ouest 70.5', -33.5, -70.5],
+    ['48.8584, 2.2945 est la tour', 48.8584, 2.2945], ['Rendez-vous: 48.8584, 2.2945 devant la tour', 48.8584, 2.2945]]) {
+    const r = await convertLocation(input);
+    assert.deepEqual([r.latitude, r.longitude], [lat, lng], input);
   }
 });
 

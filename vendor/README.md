@@ -4,7 +4,7 @@ These four files are the conversion engine of the GPSwitch website, copied byte 
 
 | File | Served at | sha256 |
 |---|---|---|
-| detector.cjs | https://gpswitch.app/js/core/detector.js?v=538 | a418c336bdccac12ad2305ce0118e7a95fcd683bd977263a362bde612d790687 |
+| detector.cjs | https://gpswitch.app/js/core/detector.js?v=613 | aa281d691fcd7dcbd953696246c995d638d361d9d1bc188ebf07a677aa147283 |
 | converter.cjs | https://gpswitch.app/js/core/converter.js?v=537 | 3cfbc99cae37467b22ab04cbc42888427eb551bb262628f042756160e14a55da |
 | geo-codecs.cjs | https://gpswitch.app/js/core/geo-codecs.js?v=537 | 24dc33de1e32a9fba73a5d08b4bebb0f093cb8e74c6ec8137c269109f518c229 |
 | geo-errors.cjs | https://gpswitch.app/js/core/geo-errors.js?v=537 | d7f5afc30a5dc15a4bb009cc955e00180a2d52ee48201928eff111f171fd093d |

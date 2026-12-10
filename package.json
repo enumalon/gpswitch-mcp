@@ -1,0 +1,55 @@
+{
+  "name": "@enumalon/gpswitch-mcp",
+  "version": "0.1.0",
+  "description": "Turn any map link or GPS coordinates into Google Maps, Waze and Apple Maps links, plus DMS, UTM and Plus Code. Runs on your machine.",
+  "mcpName": "com.enumalon/gpswitch",
+  "type": "module",
+  "bin": {
+    "gpswitch-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "files": [
+    "src/",
+    "vendor/",
+    "npm-shrinkwrap.json",
+    "server.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gps",
+    "coordinates",
+    "google-maps",
+    "waze",
+    "apple-maps",
+    "converter",
+    "utm",
+    "plus-code"
+  ],
+  "homepage": "https://gpswitch.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/enumalon/gpswitch-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/enumalon/gpswitch-mcp/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "Enumalon (https://enumalon.com)",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  }
+}

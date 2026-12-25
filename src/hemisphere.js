@@ -1,65 +1,140 @@
-// Rewrites "two blocks of numbers, each with its hemisphere" into the one form the website engine reads
-// correctly: "<latitude numbers> N|S, <longitude numbers> E|W".
-// The engine drops a hemisphere written before the numbers ("S33.5 W70.5" gives 33.5, 70.5), as a word
-// ("Sud 33.5, Ouest 70.5") or behind a label ("Lat 33.5S Lon 70.5W"), and keeps the written order
-// ("70.5W 33.5S" gives latitude 70.5). Anything else is left as it is.
+// Refuses a point that contradicts the hemispheres written in the text. The website engine drops a south or a west that
+// stands apart from its number ("S: 33.8688, 70.6693", "Latitud Sur 33.8688, Longitud -70.6693", "34.6037, 58.3816 (hémisphère sud)").
+import { createRequire } from 'node:module';
 
-const HEMISPHERES = {
-  n: 'N', nord: 'N', north: 'N', s: 'S', sud: 'S', south: 'S',
-  e: 'E', est: 'E', east: 'E', w: 'W', o: 'W', ouest: 'W', west: 'W'
-};
-const LABELS = new Set(['lat', 'latitude', 'lng', 'lon', 'long', 'longitude']);
-// One token per match, and any other character ends the rewrite: linear in the input length.
-// A comma right between two digits is a decimal comma ("N48,8584 E2,2945"); followed by a space, a separator.
-const TOKEN = /([a-z]+)|(\d+(?:[.,]\d+)?)|([°º'′"″])|([,;])|([:=\s]+)|(.)/giy;
-const MAX_REWRITE_LENGTH = 200;
+const require = createRequire(import.meta.url);
+const GeoCodecs = require('../vendor/geo-codecs.cjs');
 
-function tokens(text) {
-  const out = [];
-  TOKEN.lastIndex = 0;
-  for (let m = TOKEN.exec(text); m; m = TOKEN.exec(text)) {
-    if (m[6] !== undefined) return null;
-    if (m[1] !== undefined) {
-      const word = m[1].toLowerCase();
-      if (LABELS.has(word)) continue;
-      if (!HEMISPHERES[word]) return null;
-      out.push({ hemisphere: HEMISPHERES[word] });
-    } else if (m[2] !== undefined) out.push({ part: m[2].replace(',', '.') });
-    else if (m[3] !== undefined) out.push({ part: m[3] });
-    else if (m[4] !== undefined) out.push({ separator: true });
-  }
-  return out;
+// The "s" of "it's" and "the 1980's" is no direction, "l'ouest" is one, and so are the letters of "33.55'N" and "('S', 'W')".
+const WORD = /(?<![\p{L}\p{M}])(?:(?<!['’])[\p{L}\p{M}]|(?<!\p{L}['’])[NSEWOnewo]|[\p{L}\p{M}]{2,14})(?![\p{L}\p{M}]|['’]\p{L})/gu;
+// "33.8688° S", "33.8688 / S", "33.8688 degrees south", "33.4489 al sur", "74.006 degrés à l'ouest".
+const AFTER_NUMBER = /\d[^\p{L}\d]{0,6}(?:(?:deg\p{L}*|gra[du]\p{L}*|min\p{L}*|sec\p{L}*)[^\p{L}\d]{1,3})?(?:(?:a|al|ao|au|[àa] l|im|to the|both)[^\p{L}\d]{1,3})?$/iu;
+const BEFORE_NUMBER = /^[^\p{L}\d]{0,6}\d/u;
+// "west of Greenwich", "südlich des Äquators": the lines that part the hemispheres.
+const LINE = /^ (?:(?:of|d[eiu]|des|del|della|d[oa]|vo[nm]|od) )?(?:dell['’]|the |l['’])?(?:greenwich|[eéä](?:qu|cu)a[td]|prime|(?:null)?m[eé]rid)/iu;
+// "west of Berlin", "oeste de Barcelona": beside a place. With an article, a part of it: "the south of Brazil", "dans l'ouest de la France".
+const PLACE = /^ (?:d[eiu]|des|del|della|d[oa]|vo[nm]|of|od)(?!\p{L})/iu;
+const ARTICLE = /(?:(?<!\p{L}|\bto )(?:the|le|el|il|nel|o|no|der|den|im|het) |(?<![àa] )l['’])$/iu;
+// "sur la carte", "sul 3 livello", "2.2945 w Paryżu", "46 s N", "SW 5th Avenue": before another word or number, these are
+// prepositions, seconds or the part of a street name.
+const WEAK = /^(?:[Ss]u[rl]|[Bb]at[iı]|[Vv][ae]st|[Bb]arat|[Zz]ach|[swo]|S[EO]|[Ss][Ww]|[Nn][Ww])$/u;
+const PHRASE = /^ (?!l(?:at|on|ng)|(?:y|e|et|and|und|en) )([\p{L}\d])/iu;
+// But not beside another direction: "(n, w)", "nord og vest", "sur este", unless the two are "c'est sur la carte",
+// "Calle Mayor s/n" or "a praça e o museu". Nor as a value: "lon_ref: w".
+const BETWEEN = /^[^\p{L}\d]{1,6}(?:(?!l\P{L})\p{L}{1,3}[^\p{L}\d]{1,3})?$/u;
+const NO_PAIR = /^(?:(?:(?:ou|ov)?est|nord|sud)\P{L}+|[nseo] )su[rl]$|^(?:[ns]\P{L}+[ns]|[ewo]\P{L}+[ewo])$/iu;
+const VALUE = /[:=] ?["']?\p{L}$/u;
+
+// The words that the engine's dictionary does not hold: it knows "Sur" and "Süd", not "suroeste", "Südhalbkugel" and "15.3 secS".
+// A Map, since "constructor" is a word like any other in a text.
+const MORE = new Map([
+  ...['SE', 'SO', 'austral', 'australe', 'meridional', 'meridionale', 'méridionale', 'южное', 'déli', 'sudică', 'sudica', 'južne', 'dél', 'degS', 'minS', 'secS'].map((word) => [word, 'S']),
+  ...['nw', 'occidental', 'occidentale', 'ocidental', 'западное', 'nyugat', 'nyugati', 'oest', 'vestică', 'vestica', 'zapadne', 'degw', 'minw', 'secw'].map((word) => [word, 'W']), ['sw', 'SW']]);
+// "15.3 SECS, 59.9 SECE": in capitals, south beside an east or a west, otherwise the plural of "sec".
+const SOUTH_UNIT = /\d ?(?:deg|min|sec)s(?!\p{L})/iu;
+const EAST_OR_WEST_UNIT = /\d ?(?:deg|min|sec)[ew](?!\p{L})/iu;
+const ENDING = /(?<=\p{L}{3})(?:ern|elijke|halbkugel|[aá]fri[ck]a|am[eé]ri[ck]a|austral\p{L}+)$|^ال/iu; // "western", "Südafrika"
+const WEST = /(?<=\p{L}{3})(?:west|ouest|oeste|ovest)$/iu;
+const HEMISPHERE = /^(?:h?[eé]mis(?:ph|f)|halbkugel|półkul|yarı|полушари|الكرة)/iu;
+
+/** What the engine's own dictionary, in every language it holds, says of a word: S for "Sur" or "südlich", LAT for "Breite". */
+function lookUp(word) {
+  const read = /^1\.5 ([NSEWO]|lat|latitudes?|lng|lon|long|longitudes?)$/i.exec(GeoCodecs.plainWords(`1.5 ${word}`).words);
+  return read ? read[1].toUpperCase() : '';
 }
 
-/** Groups tokens into blocks of { hemisphere, parts }; a block ends at a separator or a second hemisphere. */
-function blocks(list) {
-  const out = [];
-  let current = null;
-  const start = () => { current = { parts: [], hemisphere: null, letterAfter: false }; out.push(current); };
-  for (const token of list) {
-    if (token.separator) { current = null; continue; }
-    if (!current) start();
-    if (token.hemisphere) {
-      if (current.hemisphere) start();
-      current.hemisphere = token.hemisphere;
-      current.letterAfter = current.parts.length > 0;
-    } else {
-      if (current.letterAfter) start();
-      current.parts.push(token.part);
-    }
-  }
-  return out;
+function meaningOf(word) {
+  if (HEMISPHERE.test(word)) return 'HEMISPHERE';
+  const known = MORE.get(word) || MORE.get(word.toLowerCase()) || lookUp(word);
+  if (known) return known;
+  const simple = word.replace(ENDING, '');
+  if (WEST.test(simple)) return `${lookUp(simple.replace(WEST, ''))}W`;
+  return simple === word ? '' : lookUp(simple);
 }
 
-const joined = (parts) => parts.reduce((text, p) => (/\d/.test(p) && text ? `${text} ${p}` : text + p), '');
+/** The words of the text that name a direction or an axis, in order. */
+function meaningfulWords(text) {
+  const known = new Map();
+  return [...text.matchAll(WORD)].map(({ 0: word, index }) => {
+    if (!known.has(word)) known.set(word, meaningOf(word));
+    return { word, meaning: known.get(word), start: index, end: index + word.length };
+  }).filter(({ meaning }) => meaning);
+}
 
-export function hemispheresAfter(input) {
-  if (input.length > MAX_REWRITE_LENGTH) return input;
-  const list = tokens(input);
-  const found = list ? blocks(list) : [];
-  if (found.length !== 2 || found.some((b) => !b.hemisphere || !b.parts.some((p) => /\d/.test(p)))) return input;
-  const lat = found.find((b) => 'NS'.includes(b.hemisphere));
-  const lng = found.find((b) => 'EW'.includes(b.hemisphere));
-  if (!lat || !lng) return input;
-  return `${joined(lat.parts)} ${lat.hemisphere}, ${joined(lng.parts)} ${lng.hemisphere}`;
+const isDirection = (item) => Boolean(item) && /^[NSEWO]+$/.test(item.meaning);
+const isAxis = (item) => Boolean(item) && !isDirection(item); // "hemisphere", "latitude", "longitude"
+const AFTER_AXIS = /^(?:[^\p{L}\d]{1,3}| (?:is|es|ist) )$/iu; // "longitude: west", "longitude is west"
+
+const isPair = (text, first, second) => isDirection(first) && isDirection(second)
+  && BETWEEN.test(text.slice(first.end, second.start)) && !NO_PAIR.test(text.slice(first.start, second.end));
+
+/** "sud-est" is one direction, so that "sud-est de Paris" is one place. */
+function joinDirections(text, items) {
+  const joined = [];
+  for (const item of items) {
+    const last = joined.at(-1);
+    if (isDirection(last) && isDirection(item) && text.slice(last.end, item.start) === '-') {
+      joined[joined.length - 1] = { word: text.slice(last.start, item.end), meaning: last.meaning + item.meaning, start: last.start, end: item.end };
+    } else joined.push(item);
+  }
+  return joined;
+}
+
+/**
+ * True when the direction is a hemisphere: it touches a number, or the word "hemisphere", "latitude" or "longitude". `isLoose`: when
+ * the numbers have none of their own, a south or a west anywhere leaves a doubt ("Buenos Aires (S, W)", "It is north and west",
+ * "South Africa", "Hotel W"), except beside a place, as a preposition or as a small letter alone.
+ */
+function isHemisphere(text, item, previous, next, isLoose) {
+  const { word, start, end } = item;
+  const before = text.slice(Math.max(0, start - 24), start), after = text.slice(end, end + 32);
+  const isPaired = isLoose && (VALUE.test(before + word) || isPair(text, previous, item) || isPair(text, item, next));
+  const [, follows = ''] = (!isPaired && WEAK.test(word) && PHRASE.exec(after)) || [];
+  // "auf der Südhalbkugel", "à l'ouest de Greenwich", "in the south of Brazil".
+  if (/halbkugel$/i.test(word) || LINE.test(after) || (isLoose && ARTICLE.test(before))) return true;
+  // "Latitud Sur 33.8688", "hémisphère sud", "Latitude: South", but "latitude sur la carte".
+  if (isAxis(previous) && AFTER_AXIS.test(text.slice(previous.end, start)) && !/\p{L}/u.test(follows)) return true;
+  // "Südliche Breite", "Batı boylamı", "southern hemisphere", "S lat 33.8688", "S-lat", but "sur latitude", "30 s lat".
+  if (isAxis(next) && /^[ -]$/.test(text.slice(end, next.start)) && !/^(?:[Ss]u[rl]|[swo])$/.test(word)) return true;
+  // "Sur 33.8688" is south in Spanish; "sur 48.8584" is mostly "at" in French.
+  if (PLACE.test(after) || (follows && !/^Su[rl] \d/.test(word + after)) || /^(?:S-Bahn|W-LAN)(?!\p{L})/iu.test(word + after)) return false;
+  return isPaired || (isLoose && !/^\p{Ll}$/u.test(word)) || AFTER_NUMBER.test(before) || BEFORE_NUMBER.test(after);
+}
+
+/** The hemispheres written in the text, as a set of letters. */
+function writtenHemispheres(text, isLoose) {
+  const words = joinDirections(text, meaningfulWords(text));
+  const found = words.filter((item, i) => isDirection(item) && isHemisphere(text, item, words[i - 1], words[i + 1], isLoose));
+  const letters = found.flatMap(({ meaning }) => [...meaning]);
+  return new Set(SOUTH_UNIT.test(text) && EAST_OR_WEST_UNIT.test(text) ? [...letters, 'S'] : letters);
+}
+
+export const hasHemisphere = (text) => writtenHemispheres(text, false).size > 0;
+
+// Coordinates read in the text itself, one number at a time. Links are left out, and so are the readings where the engine
+// paired each number with its direction: another "Sud" there names a place ("Port Sud 43.5 N 3.9 E").
+const UNPAIRED = /^(?:decimal(?!_with_direction)|dms|ddm|hemisphere_words)/;
+const SECONDS = /(?<=\d ?)s(?= ?[NSEWOnsewo](?!\p{L}))/gu; // "30 s N"
+// "minus 33.8688, 151.2093", "latitude négative : 33.8688", but "plus ou moins 48.8584", "10 € de moins : 48.8584".
+const MINUS = /(?<!\p{L}|(?<!\p{L})o[ur]? |\/)(?:(?:m[ií]nus|moins|menos|meno|eksi|минус)[^\p{L}\d:]{0,3}|n[eé]gati\p{L}*[^\p{L}\d]{1,3})(\d{1,3}(?:[.,]\d+)?)/giu;
+
+/** True when a south, a west or a minus is written in the text and the point read is north or east. */
+export function hemisphereDropped(text, { type, lat, lng }) {
+  if (!UNPAIRED.test(type)) return false;
+  if ([...text.matchAll(MINUS)].some(([, number]) => [lat, lng].includes(Number(number.replace(',', '.'))))) return true;
+  const isDecimal = type.startsWith('decimal'), plain = isDecimal ? text : text.replace(SECONDS, '"');
+  const anywhere = writtenHemispheres(plain, true);
+  // "Camping S. N33°54'10\" W6°53'20\"": a number that has its own north or east keeps it. Decimal numbers read here have none.
+  const own = isDecimal ? anywhere : writtenHemispheres(plain, false);
+  const south = own.has('N') ? own : anywhere, west = own.has('E') ? own : anywhere;
+  return (south.has('S') && lat > 0) || ((west.has('W') || west.has('O')) && lng > 0);
+}
+
+// "Longitude: 2.1900\nW Barcelona", "Longitude: 3.2247\nWest-Vlaanderen": a direction that begins the next line, before another word, is a name.
+const NEXT_LINE = /(?<![-\u2010-\u2015\u2212\d.,])(\d{1,3}(?:[.,]\d+)?)[ \u00B0]{0,3}\r?\n\s{0,4}([\p{L}\p{M}]{1,14})[ ./:-]{1,3}(?=[\p{L}\d])/gu;
+export function nameReadAsDirection(input, { type, lat, lng }) {
+  return type === 'decimal_explicit' && [...input.matchAll(NEXT_LINE)].some(([, number, word]) => {
+    const isRead = (value) => value === -Number(number.replace(',', '.')); // the number has no minus, the point has one
+    return (isRead(lat) || isRead(lng)) && /[SWO]/.test(meaningOf(word));
+  });
 }

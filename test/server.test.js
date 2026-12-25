@@ -40,14 +40,23 @@ test('an unreadable input is a tool error, not a crash', async () => {
 });
 
 test('expand_map_link follows then converts', async () => {
-  const full = 'https://www.google.com/maps/place/X/@48.8583701,2.2944813,17z';
+  const full = 'https://www.google.com/maps/place/Tour+Eiffel/@48.8559,2.29,15z/data=!4m6!3m5!1s0x47e66e2964e34e2d:0x8ddca9ee380ef7e0!8m2!3d48.8583701!4d2.2944813';
   const fetchImpl = async () => ({ status: 302, headers: new Headers({ location: full }), body: null });
   const r = await (await connect({ expand: { fetchImpl } })).callTool({ name: 'expand_map_link', arguments: { link: 'https://maps.app.goo.gl/AbC' } });
   // Only the host is returned: the rest of the address carries text chosen by whoever made the link.
   assert.equal(r.structuredContent.expandedHost, 'www.google.com');
   assert.equal(r.structuredContent.expandedUrl, undefined);
-  assert.doesNotMatch(r.content[0].text, /place\/X/);
+  assert.doesNotMatch(r.content[0].text, /Tour\+Eiffel/);
   assert.equal(r.structuredContent.latitude, 48.85837);
+});
+
+test('expand_map_link says so when the full link names a place without its position', async () => {
+  const full = 'https://www.google.com/maps/place/Tour+Eiffel/@48.8583701,2.2944813,17z';
+  const fetchImpl = async () => ({ status: 302, headers: new Headers({ location: full }), body: null });
+  const r = await (await connect({ expand: { fetchImpl } })).callTool({ name: 'expand_map_link', arguments: { link: 'https://maps.app.goo.gl/AbC' } });
+  assert.equal(r.isError, true);
+  assert.equal(r.structuredContent, undefined);
+  assert.match(r.content[0].text, /^LINK_WITHOUT_POSITION: .*coordinates of the place/);
 });
 
 test('empty, too long and misrouted inputs come back as readable tool errors', async () => {

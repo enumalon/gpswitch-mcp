@@ -10,7 +10,7 @@ function fakeFetch(routes, calls = []) {
   };
 }
 
-const FULL = 'https://www.google.com/maps/place/X/@48.8583701,2.2944813,17z';
+const FULL = 'https://www.google.com/maps/place/Tour+Eiffel/@48.8559,2.29,15z/data=!4m6!3m5!1s0x47e66e2964e34e2d:0x8ddca9ee380ef7e0!8m2!3d48.8583701!4d2.2944813';
 
 test('follows a short link to the full Google Maps address', async () => {
   const calls = [];

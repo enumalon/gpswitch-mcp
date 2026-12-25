@@ -36,11 +36,12 @@ test('a redirect loop stops after exactly five requests', async () => {
   assert.equal(calls.length, 5);
 });
 
-// Without the guard of src/engine.js the worst of these took 4.8 s. Alone they answer in under 300 ms;
-// the margin covers the four test files running in parallel.
+// An older engine took 4.8 s on the first ones. A point is read again in five languages: the last two are the slowest of that kind.
+// Alone they answer in under 300 ms; the margin covers the four test files running in parallel.
 test('crafted 2,000-character inputs answer in under 1.5 s', async () => {
   const fill = (p, u) => { let b = ''; while ((p + b + u + 'x').length <= 2000) b += u; return p + b + 'x'; };
-  for (const input of [fill('waze.com/navigate', '9'), fill('waze.com/?lat=', '1'), fill('waze://?lat=', '1'), fill('waze.com/', 'lat=' + '9'.repeat(30) + 'x')]) {
+  for (const input of [fill('waze.com/navigate', '9'), fill('waze.com/?lat=', '1'), fill('waze://?lat=', '1'), fill('waze.com/', 'lat=' + '9'.repeat(30) + 'x'),
+    fill('48.8584 N 2.2945 E ', '1 '), fill('lat 48.8584 lon 2.2945 ', '1A')]) {
     const t = performance.now(); await convertLocation(input);
     assert.ok(performance.now() - t < 1500, input.slice(0, 30));
   }

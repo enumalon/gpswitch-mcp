@@ -6,7 +6,7 @@
 
 class GPSConverter {
     constructor() {
-        this.detector = new InputDetector();
+        this.detector = new InputDetector((lat, lng) => this.generateAllFormats(lat, lng));
     }
 
     /**
@@ -19,6 +19,8 @@ class GPSConverter {
         const detection = this.detector.detect(input);
 
         if (!detection.success) {
+            // Un lien sans position peut porter l'identifiant de la fiche : la recherche donnera le point.
+            if (detection.placeId) return { ...detection, requiresGeocoding: true };
             throw new Error(detection.error || 'DETECTION_FAILED');
         }
 

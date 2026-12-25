@@ -1,7 +1,7 @@
 // Offline conversion: wraps the GPSwitch website engine (vendor/) without changing it.
 import { createRequire } from 'node:module';
 import { parseShortLink } from './expand.js';
-import { hemispheresAfter } from './hemisphere.js';
+import { hasHemisphere, hemisphereDropped, nameReadAsDirection } from './hemisphere.js';
 
 const require = createRequire(import.meta.url);
 
@@ -17,11 +17,17 @@ const MESSAGES = {
   INPUT_EMPTY: 'Empty input: paste a map link or coordinates.',
   INPUT_TOO_LONG: `Input too long: ${MAX_INPUT_LENGTH} characters at most.`,
   SHORT_URL_DETECTED: 'Short Google link: this tool does not follow it; expand_map_link does.',
-  LINK_WITHOUT_POSITION: 'This link names a place without giving its position, so it cannot be converted. A link copied from the map view, or the coordinates, can be.',
-  HEMISPHERE_NOT_READ: 'The hemispheres in this text cannot be matched safely to the numbers. Write the position as 33.5S 70.5W, or with signs: -33.5, -70.5.',
-  AMBIGUOUS_NUMBERS: 'Several numbers in this text could be the position. Send only the latitude and the longitude.',
+  LINK_WITHOUT_POSITION: 'This link names a place without giving its position, and this tool works offline. Open the link in a maps app, then send the coordinates of the place.',
+  // The three codes below come from the engine; the website keeps their messages outside the vendored files.
+  invalidLink: 'This link gives no place this tool can read. Send the coordinates of the place.',
+  invalidWaze: 'This Waze link has no clear destination. Send the link of the place or its coordinates.',
+  multipleLinks: 'This text holds several links. Send them one at a time.',
+  HEMISPHERE_NOT_READ: 'The hemispheres in this text cannot be matched safely to the numbers. Check the signs (south and west are negative), then send the position alone: -33.5, -70.5 or 33.5S 70.5W.',
+  DEPENDS_ON_LANGUAGE: 'A letter or word in this text changes the position from one language to another (O is west in French or Spanish, east in German). Write N, S, E or W, or use signs: -33.5, -70.5.',
+  AMBIGUOUS_NUMBERS: 'The position in this text cannot be told apart safely. Send only the latitude and the longitude, e.g. 48.8584, 2.2945.',
   MINUTES_NOT_READ: 'Degrees and minutes cannot be read in this form. Write them as 48°51.5\'N 2°17.7\'E, or as decimal degrees (48.8583, 2.295).',
   SEVERAL_POSITIONS: 'This text holds more than one position. Send them one at a time.',
+  STREET_OR_DEGREES: 'Whole numbers with N, S, E or W can be a street address ("55 N 100 E, Logan" is in Utah), which this tool does not read. If the person names a town, it is an address: do not add degree signs. If they are degrees, write the sign: 55° N, 100° E.',
   EXPANDED_TOO_LONG: `The short link leads to a Google address longer than ${MAX_INPUT_LENGTH} characters, which is not read.`,
   ADDRESS_NOT_SUPPORTED: 'This looks like a street address. This tool works offline and only reads coordinates and map links that contain a position.',
   DETECTION_FAILED: 'Format not recognised: paste a latitude and a longitude (e.g. 48.8584, 2.2945) or a map link.'
@@ -30,8 +36,8 @@ const MESSAGES = {
 const INVERTED_NOTE = 'Read as longitude, latitude: the first number is above 90, so it cannot be a latitude.';
 
 export function errorResult(code) {
-  const message = MESSAGES[code] || GeoErrors.message(code, 'en') || MESSAGES.DETECTION_FAILED;
-  return { ok: false, error: code, message };
+  const message = MESSAGES[code] || GeoErrors.message(code, 'en');
+  return message ? { ok: false, error: code, message } : errorResult('DETECTION_FAILED'); // an exception that is not a refusal
 }
 
 function pickFormats(formats) {
@@ -67,145 +73,154 @@ function shape(result) {
 
 // Guards for inputs the website engine misreads. Each one can go once the engine itself handles the case.
 
-// A long run of digits once took the Waze patterns of the engine about 4 s at 2,000 characters.
-// The engine no longer backtracks there; the cap stays, since no supported format has 31 digits in a row.
-const LONG_DIGIT_RUN = /\d{31}/;
-function decodedForGuard(input) {
-  try { return decodeURIComponent(input); } catch { return input; }
+// The website knows the language of its page; this tool does not. "O" is west in French or Spanish and east in
+// German, "w" is west in English and "in" in Polish: a point that changes with the language is not given.
+const LANGUAGES = ['de', 'es', 'pl', 'pt', 'tr'];
+async function languageCode(input, { lat, lng }) {
+  for (const lang of LANGUAGES) {
+    const converter = new GPSConverter();
+    converter.detector.lang = lang;
+    const other = await converter.convert(input).catch(() => ({}));
+    if (other.lat !== lat || other.lng !== lng) return 'DEPENDS_ON_LANGUAGE';
+  }
+  return null;
 }
 
-// The engine takes text holding one clear decimal pair for a street address
-// ("Rendez-vous: 48.8584, 2.2945 devant la tour"). Such a pair is read on its own,
-// unless a hemisphere letter stands in the text.
-const PAIR_IN_TEXT = /(?<![\d.])(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})(?![\d.])/g;
-const LONE_HEMISPHERE_LETTER = /(?<![a-z])[NSEWO](?![a-z])/i;
-function pairInText(text) {
-  const pairs = [...text.matchAll(PAIR_IN_TEXT)];
-  if (pairs.length !== 1 || LONE_HEMISPHERE_LETTER.test(text) || HEMISPHERE_WORD.test(text)) return null;
-  return `${pairs[0][1]}, ${pairs[0][2]}`;
+// Degrees, then minutes, then seconds, beside a decimal number: the engine keeps one of them ("48 51.8584 N, 2.2945 E" gives
+// 51.8584, "48°51'30.2 N, 2.2945 E" gives 30.2, "lat 48.8584, lon 2 17.7" gives 2, "lat 48 51.5, lon 2:17:40" gives 48, 51.5), or
+// takes the minutes for degrees ("40d 14.169' N, 3d 32.233' W", "48° 51' N, 2d 17 E"), or drops the seconds ("N48° 51' E2° 17 40.2").
+// The degree sign can be damaged by a copy ("40Â° 42.768'") or written "gr." or "$^\circ$".
+const DEGREES_THEN_MINUTES = /(?<![\d.:/-]|(?<!\.\d{1,20}|\D),)(\d{1,3})(?=(?: ?(?:[^\s\d.,;:]{0,5}°|[do][.,:-]?|(?:deg|dg|gr)\p{L}*\.?|[$^{\\]{1,4}circ[}$]{0,2}) ?| )([0-5]?\d(?:[.,]\d+)?)(?![\d.,:/]*\d)(?: (?!l(?:ng|on)))?(['"]|[^\p{L}\d]{1,4}(?=l(?:ng|on))|)(?: ?([0-5]?\d(?:[.,]\d+)?)(?![:/h-]?\d))?)/giu;
+// "48:51:30.2 N, 2° E", "48-51-30.2 N, 2° E", not the number of a list ("1:48.8584 N").
+const JOINED = /(?<![\d.,:/-])(\d{2,3})[:-]([0-5]?\d(?:[.,]\d+)?)()(?:[:-]([0-5]?\d(?:[.,]\d+)?))?(?![\d:])/g;
+const toNumber = (written = '0') => Number(written.replace(',', '.'));
+
+function minutesDropped(text, { type, lat, lng }) {
+  const isDecimal = String(type).startsWith('decimal');
+  if (!isDecimal && type !== 'hemisphere_words') return false;
+  const isNear = (number, margin) => [lat, lng].some((value) => Math.abs(Math.abs(value) - number) <= margin);
+  const isRead = (written) => Boolean(written) && isNear(toNumber(written), 0);
+  const groups = [...text.matchAll(DEGREES_THEN_MINUTES), ...(type === 'decimal_with_direction' ? text.matchAll(JOINED) : [])];
+  return groups.some(([, degrees, minutes, mark, seconds]) => {
+    if (isDecimal && isRead(degrees)) return !isRead(minutes) || Boolean(mark);
+    const inMinutes = toNumber(degrees) + toNumber(minutes) / 60;
+    if (isNear(inMinutes + toNumber(seconds) / 3600, 0.0001)) return false; // read whole
+    return !isRead(degrees) && (isRead(minutes) || isRead(seconds) || (/^\d+$/.test(minutes) && isNear(inMinutes, 0.0001)));
+  });
 }
 
-// A decimal reading is kept only when nothing in the text could change it. Otherwise it would give a
-// false point: a hemisphere the engine did not apply (after hemispheresAfter has rewritten what it can),
-// minutes or seconds it dropped, a choice between several positions, numbers that do not follow each
-// other ("48.8584, 2.2945, alt 35" gives 48.8584, 35), or two whole numbers picked out of text that
-// holds no coordinates ("8FW4V75V" gives 8, 4; "N48 51;;;;x" gives 48, 51).
-// "est" is also the French "is": it counts as a hemisphere only between a number and another number,
-// a separator or the end ("2.2945 Est 48.8584"), not in "48.8584, 2.2945 est la tour".
-const HEMISPHERE_WORD = /(?<![a-z])(?:nord|sud|ouest|north|south|east|west)(?![a-z])|\d\s*est(?=\s*(?:[\d,;]|$))/i;
-const HEMISPHERE_LETTER = /(?<![a-z])[NSEWO](?![a-z])/gi;
-// "it's", "O'Brien": a letter joined to a word by an apostrophe is not a hemisphere.
-const CONTRACTED_WORD = /(?<![a-z])[a-z]+(?:['’][a-z]+)+/gi;
-function hemisphereUnread(text, type) {
-  if (HEMISPHERE_WORD.test(text)) return true;
-  const letters = (text.replace(CONTRACTED_WORD, ' ').match(HEMISPHERE_LETTER) || []).map((l) => l.toUpperCase());
-  if (type !== 'decimal_with_direction') return letters.length > 0;
-  return !(letters.length === 2 && 'NS'.includes(letters[0]) && 'EWO'.includes(letters[1]));
+// Two positions ("48.8584 N 2.2945 E, 45.4642 N 9.19 E"): the engine reads the first and says nothing of the other.
+// "N48 51.504" holds minutes, "10:00:00.123" a time. One position can be written twice, in decimal degrees then in minutes.
+const LATITUDES = [/(?<![\p{L}/]['’]?)[NS](?![\p{L}°])/giu, /(?<!\p{L})lat(?:itude)?(?!\p{L})/giu];
+const WRITTEN_DEGREES = /(?<![\d.]|(?<!\.\d{1,20}),|\d:|\d' ?|(?<![\d.,])\d{1,3}(?:°| deg\p{L}*)? ?)(\d{1,3})(?:[.,](\d+)|° ?(\d{1,2}(?:[.,]\d+)?)'(?: ?(\d{1,2}(?:[.,]\d+)?) ?")?|(?=°? ?[NSEW](?![\p{L}\d])))/gu;
+
+/** The value of a number written in degrees, and how far from it the engine can have read it. */
+function valueOf([, degrees, decimals, minutes, seconds]) {
+  if (decimals) return [toNumber(`${degrees}.${decimals}`), Math.max(0.001, 0.6 / 10 ** decimals.length)];
+  const inWords = /^\d+$/.test(minutes) && !seconds; // 51' 30 seconds
+  return [toNumber(degrees) + toNumber(minutes) / 60 + toNumber(seconds) / 3600, inWords ? 0.017 : 0.0001];
 }
 
-// The pair read must be two numbers that follow each other, with no other decimal number in the text
-// ("Point 4: 0.5, 0.5" gives 4, 0.5) and no number joined to it by a space only ("48 51.8584 N, 2.2945 E"
-// gives 51.8584, 2.2945: degrees, then minutes).
-const NUMBER_IN_TEXT = /\d+(?:[.,]\d+)?/g;
-function isCleanPair(text, result) {
-  const numbers = [...text.matchAll(NUMBER_IN_TEXT)]
-    .map((m) => ({ value: Number(m[0].replace(',', '.')), start: m.index, end: m.index + m[0].length }));
-  const is = (n, v) => Math.abs(n.value - Math.abs(v)) < 1e-9;
-  const i = numbers.findIndex((n, k) => k + 1 < numbers.length
-    && ((is(n, result.lat) && is(numbers[k + 1], result.lng)) || (is(n, result.lng) && is(numbers[k + 1], result.lat))));
-  if (i < 0) return false;
-  if (numbers.some((n, k) => k !== i && k !== i + 1 && !Number.isInteger(n.value))) return false;
-  const joined = (a, b) => Boolean(a && b) && /^\s+$/.test(text.slice(a.end, b.start));
-  return !joined(numbers[i - 1], numbers[i]) && !joined(numbers[i + 1], numbers[i + 2]);
+function severalPositions(text, { type, lat, lng }) {
+  if (!/^(?:decimal|dms|ddm|hemisphere)/.test(type)) return false;
+  const written = [...text.matchAll(WRITTEN_DEGREES)];
+  const isOther = written.map((match) => {
+    const [value, margin] = valueOf(match);
+    return [lat, lng].every((read) => Math.abs(Math.abs(read) - value) > margin);
+  });
+  // Another pair: "… and 45.4642, 9.19", "POINT(9.19 45.4642)".
+  const gapAfter = (match, i) => text.slice(match.index + match[0].length, written[i + 1]?.index);
+  if (written.some((match, i) => isOther[i] && isOther[i + 1] && /^[^\p{L}\d]{1,4}$/u.test(gapAfter(match, i)))) return true;
+  // Another latitude, and two numbers that are not in the point read, or one among four.
+  const { words } = GeoCodecs.plainWords(text);
+  if (!LATITUDES.some((mark) => (words.match(mark) || []).length > 1)) return false;
+  return isOther.filter(Boolean).length > (written.length > 3 ? 0 : 1);
 }
 
-const MINUTES_AFTER_NUMBER = /\d\s*['′"″]/;
-const DECIMAL_NUMBER = /\d+\.\d+/g;
-const COORDINATE_WORDS = /(?<![a-z])(?:lat(?:itude)?|lng|lon(?:g(?:itude)?)?|[NSEWO])(?![a-z])/gi;
-function isStrayNumberPair(text, result) {
-  if (!Number.isInteger(result.lat) || !Number.isInteger(result.lng)) return false;
-  return /[a-z]/i.test(text.replace(COORDINATE_WORDS, ''));
+// "55 N 100 E" is a position in whole degrees, or a street of a numbered grid ("55 N 100 E, Logan, UT 84321"), and an assistant
+// often sends the numbers without the town. Only their own degree sign, or "lat" and "lon" beside each of them, tells them apart:
+// "What is the latitude and longitude of 55 N 100 E, Logan?" and "75 N 100 W, Logan. High of 75°F today" are streets.
+const OWN_NAMES = ['lat(?:itudes?)?', 'l(?:ng|on|ong|ongitudes?)'].map((name) =>
+  new RegExp(`(?<!\\p{L})${name}[^\\p{L}\\d]{1,4}(?:[NSEWO] ?)?\\d|\\d ?[NSEWO]\\p{L}{0,9} ${name}(?!\\p{L})`, 'iu'));
+const DIRECTION = '(?:[NSEWO]|north|nord|south|sud|east|est|west|ouest)(?!\\p{L})';
+function isStreetGrid(text, { type, lat, lng }) {
+  if (!/^(?:decimal_with_direction|hemisphere_words)$/.test(type)) return false;
+  const { words } = GeoCodecs.plainWords(text); // "33 degrees" and "33 Grad" are "33°" there
+  const whole = words.match(/(?<!\d[.,]?)\d+(?![.,]?\d)/g) || []; // not "48.0"
+  const values = [lat, lng].map((value) => String(Math.abs(value)));
+  const isSigned = (value) => new RegExp(`(?<!\\d)${value} ?° ?${DIRECTION}|(?<!\\p{L})${DIRECTION} ?${value} ?°`, 'iu').test(words);
+  if (!values.every((value) => whole.includes(value)) || values.every(isSigned)) return false;
+  return !OWN_NAMES.every((name) => name.test(words) || name.test(text)); // "48 N latitude" is "48 N" there
 }
+
 function misreadCode(text, result) {
+  if (severalPositions(text, result)) return 'SEVERAL_POSITIONS';
   // "N 48 E 2, 35": the number after the comma would be read as minutes.
   if (String(result.type).startsWith('hemisphere_') && /\d\s*[,;]\s*-?\d/.test(text)) return 'AMBIGUOUS_NUMBERS';
   // "S12E34W" is hemispheres, not a geohash.
   if (result.type === 'geohash' && /^[\dnsew]+$/i.test(text.trim())) return 'HEMISPHERE_NOT_READ';
-  if (!String(result.type).startsWith('decimal')) return null;
-  if (hemisphereUnread(text, result.type)) return 'HEMISPHERE_NOT_READ';
-  if (MINUTES_AFTER_NUMBER.test(text)) return 'MINUTES_NOT_READ';
-  if ((text.match(DECIMAL_NUMBER) || []).length > 2) return 'SEVERAL_POSITIONS';
-  if (!isCleanPair(text, result)) return 'AMBIGUOUS_NUMBERS';
-  return isStrayNumberPair(text, result) ? 'DETECTION_FAILED' : null;
+  if (minutesDropped(text, result)) return 'MINUTES_NOT_READ';
+  if (isStreetGrid(text, result)) return 'STREET_OR_DEGREES';
+  return hemisphereDropped(text, result) ? 'HEMISPHERE_NOT_READ' : null;
 }
 
 function refusalCode(input) {
   if (typeof input !== 'string') return 'INPUT_EMPTY';
   if (input.length > MAX_INPUT_LENGTH) return 'INPUT_TOO_LONG';
   if (!input.trim()) return 'INPUT_EMPTY';
-  if (LONG_DIGIT_RUN.test(decodedForGuard(input))) return 'DETECTION_FAILED';
   return null;
 }
 
-// The engine flags a Google link without a position as "short", and finds no pattern in another one
-// or in a text holding two positions. Only a real short link, alone or inside a sentence, is sent on
-// to expand_map_link.
-const SHORT_LINK_IN_TEXT = /(?:^|[^\w.-])(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.page)\//i;
-const LINK = /^\s*https?:\/\//i;
-
-// Text the engine could not read at all: says why when the reason is clear, otherwise null.
-// "2.2945 Est 48.8584", "48.85, 2.29 S": a hemisphere it could not place. "A6 48.8, 2.3",
-// "Point 4: 0.5, 0.5": a decimal pair among other numbers.
+// Text the engine could not read: says why when the reason is clear, otherwise null. It never gives a point.
+const PAIR_IN_TEXT = /(?<![\d.])-?\d{1,2}\.\d{3,}\s*,\s*-?\d{1,3}\.\d{3,}(?![\d.])/g;
+const DECIMAL_NUMBER = /\d+[.,]\d+/g;
 function unreadCode(text) {
-  if (LINK.test(text)) return 'LINK_WITHOUT_POSITION';
-  if ([...text.matchAll(PAIR_IN_TEXT)].length > 1) return 'SEVERAL_POSITIONS';
-  const decimals = (text.match(DECIMAL_NUMBER) || []).length;
-  const hemisphere = HEMISPHERE_WORD.test(text) || LONE_HEMISPHERE_LETTER.test(text);
-  if (decimals >= 2 && hemisphere) return 'HEMISPHERE_NOT_READ';
-  const numbers = (text.match(NUMBER_IN_TEXT) || []).length;
-  return numbers > 2 && decimals > 0 ? 'AMBIGUOUS_NUMBERS' : null;
+  if ((text.match(PAIR_IN_TEXT) || []).length > 1) return 'SEVERAL_POSITIONS';
+  if ((text.match(DECIMAL_NUMBER) || []).length < 2) return null;
+  return hasHemisphere(text) ? 'HEMISPHERE_NOT_READ' : 'AMBIGUOUS_NUMBERS';
 }
 
-function errorCode(error, input) {
+// The engine also calls "short" the links of maps.apple, share.google or g.co, which expand_map_link does not follow.
+const SHORT_LINK_IN_TEXT = /(?:^|[^\w.-])(?:maps\.app\.goo\.gl|goo\.gl\/maps|g\.page)\//i;
+function errorCode(error, input, text) {
   const code = error && error.message ? error.message : 'DETECTION_FAILED';
-  if (code === 'NO_PATTERN_MATCH') return unreadCode(input) || code;
+  if (code === 'NO_PATTERN_MATCH') return unreadCode(text) || code;
   if (code !== 'SHORT_URL_DETECTED' || parseShortLink(input)) return code;
   return SHORT_LINK_IN_TEXT.test(input) ? code : 'LINK_WITHOUT_POSITION';
 }
 
-/** Reads a position with the website engine; returns the result and the text it was read from. */
-async function readPosition(text) {
-  const result = await new GPSConverter().convert(text);
-  if (!result.requiresGeocoding) return { result, text };
-  if (LINK.test(text)) throw new Error('LINK_WITHOUT_POSITION');
-  const pair = pairInText(text);
-  const fromPair = pair ? await new GPSConverter().convert(pair) : null;
-  // The pair is judged within the whole text: in "Point 48 51.8584, 2.2945", 51.8584 is minutes.
-  if (fromPair && !fromPair.requiresGeocoding && isCleanPair(text, fromPair)) return { result: fromPair, text: pair };
-  throw new Error(unreadCode(text) || 'ADDRESS_NOT_SUPPORTED');
+// What the website would look up online: the town of a short Plus Code, the place a link names, or an address.
+function lookupCode(result, text) {
+  if (result.localCode) return 'shortPlusCode';
+  if (result.placeLabel || result.placeId) return 'LINK_WITHOUT_POSITION';
+  return unreadCode(text) || 'ADDRESS_NOT_SUPPORTED';
+}
+
+// The text that the checks read: the digits and marks of every script as the engine reads them, "Ｗ" and "𝐖" as W, an accent and
+// its letter as one (they are two in the name of a Mac file), and none of the invisible characters of a copied page: a soft hyphen
+// or a joiner stands inside a word, the others between two.
+function plainText(input, detector) {
+  return detector.normalize(input.replace(/[\u00AD\u200C\u200D\u2060]/g, '').replace(/\p{Cf}/gu, ' ')).normalize('NFC')
+    .replace(/[Ａ-Ｚａ-ｚ\u{1D400}-\u{1D7FF}]/gu, (letter) => letter.normalize('NFKC')).replace(/ʼ/g, "'");
 }
 
 /** Converts a map link or coordinates. Never throws, never touches the network. */
 export async function convertLocation(input) {
   const refused = refusalCode(input);
   if (refused) return errorResult(refused);
+  let text = input;
   try {
-    const { result, text } = await readPosition(hemispheresAfter(input));
-    const misread = misreadCode(text, result);
-    if (misread === 'AMBIGUOUS_NUMBERS') return await clearPairOr(text, misread);
-    return misread ? errorResult(misread) : shape(result);
+    const converter = new GPSConverter();
+    text = plainText(input, converter.detector);
+    const result = await converter.convert(input);
+    const code = result.requiresGeocoding ? lookupCode(result, text)
+      : misreadCode(text, result) || (nameReadAsDirection(input, result) && 'HEMISPHERE_NOT_READ') || await languageCode(input, result);
+    return code ? errorResult(code) : shape(result);
   } catch (error) {
-    return errorResult(errorCode(error, input));
+    try {
+      return errorResult(errorCode(error, input, text));
+    } catch {
+      return errorResult('DETECTION_FAILED'); // the checks failed on this text as well
+    }
   }
-}
-
-// Whole numbers around one clear decimal pair ("Point 3: 48.8584, 2.2945", "48.8584, 2.2945, alt 35"):
-// the pair is the position. Without such a pair, or with a number joined to it ("Point 48 51.8584, 2.2945"),
-// the refusal stands.
-async function clearPairOr(text, code) {
-  const pair = pairInText(text);
-  if (!pair) return errorResult(code);
-  const result = await new GPSConverter().convert(pair);
-  const refused = result.requiresGeocoding || misreadCode(pair, result) || !isCleanPair(text, result);
-  return refused ? errorResult(code) : shape(result);
 }

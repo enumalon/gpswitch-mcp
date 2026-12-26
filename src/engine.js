@@ -58,13 +58,16 @@ function pickLinks(links) {
   return { googleMaps: byId.google, waze: byId.waze, appleMaps: byId.apple };
 }
 
+// The engine names the app of most links, but not of every Google Maps and Apple Maps one.
+const APPS = { google: 'Google Maps', apple: 'Apple Maps' };
+
 function shape(result) {
   const location = {
     ok: true,
     latitude: Number(result.lat.toFixed(6)),
     longitude: Number(result.lng.toFixed(6)),
     detectedFormat: result.type,
-    source: result.source || null,
+    source: result.source || APPS[result.type.split('_')[0]] || null,
     formats: pickFormats(result.formats),
     links: pickLinks(result.links)
   };
@@ -87,12 +90,13 @@ async function languageCode(input, { lat, lng }) {
 }
 
 // Degrees, then minutes, then seconds, beside a decimal number: the engine keeps one of them ("48 51.8584 N, 2.2945 E" gives
-// 51.8584, "48°51'30.2 N, 2.2945 E" gives 30.2, "lat 48.8584, lon 2 17.7" gives 2, "lat 48 51.5, lon 2:17:40" gives 48, 51.5), or
-// takes the minutes for degrees ("40d 14.169' N, 3d 32.233' W", "48° 51' N, 2d 17 E"), or drops the seconds ("N48° 51' E2° 17 40.2").
+// 51.8584, "48:51:30.2 N, 2° E" gives 30.2, "lat 48.8584, lon 2 deg 17" gives 2, "lat 48 51.5, lon 2:17:40" gives 48, 51.5), or
+// takes the minutes for degrees ("40Â° 42.768' N, 74Â° 0.360' W"), or drops the seconds ("N48° 51' E2° 17 40.2").
 // The degree sign can be damaged by a copy ("40Â° 42.768'") or written "gr." or "$^\circ$".
 const DEGREES_THEN_MINUTES = /(?<![\d.:/-]|(?<!\.\d{1,20}|\D),)(\d{1,3})(?=(?: ?(?:[^\s\d.,;:]{0,5}°|[do][.,:-]?|(?:deg|dg|gr)\p{L}*\.?|[$^{\\]{1,4}circ[}$]{0,2}) ?| )([0-5]?\d(?:[.,]\d+)?)(?![\d.,:/]*\d)(?: (?!l(?:ng|on)))?(['"]|[^\p{L}\d]{1,4}(?=l(?:ng|on))|)(?: ?([0-5]?\d(?:[.,]\d+)?)(?![:/h-]?\d))?)/giu;
-// "48:51:30.2 N, 2° E", "48-51-30.2 N, 2° E", not the number of a list ("1:48.8584 N").
-const JOINED = /(?<![\d.,:/-])(\d{2,3})[:-]([0-5]?\d(?:[.,]\d+)?)()(?:[:-]([0-5]?\d(?:[.,]\d+)?))?(?![\d:])/g;
+// "48:51:30.2 N, 2° E", "6-12-30.5 S, 106° E", not the number of a list ("1:48.8584 N") nor "24/7". "N40°42'46.1\", W74/30" is read 74.
+const JOINED = /(?<![\d.,:/-])(\d{2,3}(?=[:-])|\d{1,3}(?=[:/-][0-5]?\d[:/-]))[:/-]([0-5]?\d(?:[.,]\d+)?)()(?:[:/-]([0-5]?\d(?:[.,]\d+)?))?(?![\d:/])/g;
+const JOINED_DEGREES = /(?<![\d.,:/-])(\d{1,3})[:/-][0-5]?\d/g;
 const toNumber = (written = '0') => Number(written.replace(',', '.'));
 
 function minutesDropped(text, { type, lat, lng }) {
@@ -100,6 +104,7 @@ function minutesDropped(text, { type, lat, lng }) {
   if (!isDecimal && type !== 'hemisphere_words') return false;
   const isNear = (number, margin) => [lat, lng].some((value) => Math.abs(Math.abs(value) - number) <= margin);
   const isRead = (written) => Boolean(written) && isNear(toNumber(written), 0);
+  if (!isDecimal && [...text.matchAll(JOINED_DEGREES)].some(([, degrees]) => isRead(degrees))) return true;
   const groups = [...text.matchAll(DEGREES_THEN_MINUTES), ...(type === 'decimal_with_direction' ? text.matchAll(JOINED) : [])];
   return groups.some(([, degrees, minutes, mark, seconds]) => {
     if (isDecimal && isRead(degrees)) return !isRead(minutes) || Boolean(mark);
@@ -107,6 +112,31 @@ function minutesDropped(text, { type, lat, lng }) {
     if (isNear(inMinutes + toNumber(seconds) / 3600, 0.0001)) return false; // read whole
     return !isRead(degrees) && (isRead(minutes) || isRead(seconds) || (/^\d+$/.test(minutes) && isNear(inMinutes, 0.0001)));
   });
+}
+
+// "N 48 E 2, 35" and "40 31,1' N,74 01,5' W": the number after a comma read as minutes or as seconds of the one before it.
+const ACROSS_COMMA = /(?:(\d{1,3})\D{1,4})?(?<!\d)(\d{1,3}) ?[,;] ?(\d{1,2}(?:[.,]\d+)?)(?!\d)/g;
+function commaCrossed(text, { type, lat, lng }) {
+  if (!type.startsWith('hemisphere_')) return false;
+  const isRead = (number) => [lat, lng].some((value) => Math.abs(Math.abs(value) - number) < 0.00001);
+  return [...text.matchAll(ACROSS_COMMA)].some(([, degrees, before, after]) => toNumber(after) > 0
+    && (isRead(toNumber(before) + toNumber(after) / 60) || isRead(toNumber(degrees) + toNumber(before) / 60 + toNumber(after) / 3600)));
+}
+
+// Numbers that are no pair, or a pair in another order: "(48,85)" is one number in most of Europe, "GPS 48 51,2", "48 deg 51,2°" and "« 48°51 »" are
+// one coordinate, "81,5 cm, 43,3 cm" and "81,5 x 43,3 cm" are sizes (but not "48.8584, 2.2945 M. Dupont", nor a "$" that closes a
+// formula), and GeoJSON and SQL write the longitude first.
+const ONE_NUMBER = /(?<![\d.,])(\d{1,3})(,|[ °]{1,2}| ?d(?:eg)?\.? )(\d{1,3}(?:[.,]\d+)?)(?![.,]?\d)( ?(?:°|d(?:eg)?(?!\p{L})))?/giu;
+const MEASURE = /(?<![\d.,$])(\d{1,3}(?:[.,]\d+)?)(?: ?[x×] ?(\d{1,3}(?:[.,]\d+)?))?(?: ?[x×] ?(\d{1,3}(?:[.,]\d+)?))? ?(?:[cmk]?m|ha|kg|px|[€$£%])(?![\p{L}\d])/giu;
+const LONGITUDE_FIRST = /coordinates["']? ?[:=] ?\[|ST_(?:Make)?Point ?\(/i;
+function isNoPair(text, { type, lat, lng }) {
+  if (!type.startsWith('decimal')) return false;
+  const isRead = (written, values) => values.includes(toNumber(written));
+  const sizes = [...text.matchAll(MEASURE)].flatMap(([, ...numbers]) => numbers.filter(Boolean).map(toNumber));
+  if (sizes.includes(Math.abs(lat)) && sizes.includes(Math.abs(lng))) return true;
+  if (type !== 'decimal_standard') return false;
+  return LONGITUDE_FIRST.test(text) || [...text.matchAll(ONE_NUMBER)].some(([, first, between, second, sign]) =>
+    isRead(first, [lat]) && isRead(second, [lng]) && (/[°d]/i.test(between) ? !sign || !Number.isInteger(lng) : (between === ',') === Number.isInteger(lng)));
 }
 
 // Two positions ("48.8584 N 2.2945 E, 45.4642 N 9.19 E"): the engine reads the first and says nothing of the other.
@@ -155,8 +185,7 @@ function isStreetGrid(text, { type, lat, lng }) {
 
 function misreadCode(text, result) {
   if (severalPositions(text, result)) return 'SEVERAL_POSITIONS';
-  // "N 48 E 2, 35": the number after the comma would be read as minutes.
-  if (String(result.type).startsWith('hemisphere_') && /\d\s*[,;]\s*-?\d/.test(text)) return 'AMBIGUOUS_NUMBERS';
+  if (commaCrossed(text, result) || isNoPair(text, result)) return 'AMBIGUOUS_NUMBERS';
   // "S12E34W" is hemispheres, not a geohash.
   if (result.type === 'geohash' && /^[\dnsew]+$/i.test(text.trim())) return 'HEMISPHERE_NOT_READ';
   if (minutesDropped(text, result)) return 'MINUTES_NOT_READ';
@@ -189,25 +218,32 @@ function errorCode(error, input, text) {
   return SHORT_LINK_IN_TEXT.test(input) ? code : 'LINK_WITHOUT_POSITION';
 }
 
-// What the website would look up online: the town of a short Plus Code, the place a link names, or an address.
+// What the website would look up online: the town of a short Plus Code, the place a link names, or an address. "55 N 100 E, Logan" and
+// "cyclone near 15 S 100 E" can be a street or degrees.
+const GRID = new RegExp(`(?<![\\d.,])\\d{1,3} ?${DIRECTION}[ ,]{1,3}\\d{1,3} ?${DIRECTION}`, 'iu');
 function lookupCode(result, text) {
   if (result.localCode) return 'shortPlusCode';
   if (result.placeLabel || result.placeId) return 'LINK_WITHOUT_POSITION';
-  return unreadCode(text) || 'ADDRESS_NOT_SUPPORTED';
+  return unreadCode(text) || (GRID.test(text) ? 'STREET_OR_DEGREES' : 'ADDRESS_NOT_SUPPORTED');
 }
 
-// The text that the checks read: the digits and marks of every script as the engine reads them, "Ｗ" and "𝐖" as W, an accent and
-// its letter as one (they are two in the name of a Mac file), and none of the invisible characters of a copied page: a soft hyphen
-// or a joiner stands inside a word, the others between two.
+// The text that the checks read: the digits and marks of every script as the engine reads them, "Ｗ" and "𝐖" as W, and none of the
+// invisible characters of a copied page: a soft hyphen or a joiner stands inside a word, the others between two.
 function plainText(input, detector) {
-  return detector.normalize(input.replace(/[\u00AD\u200C\u200D\u2060]/g, '').replace(/\p{Cf}/gu, ' ')).normalize('NFC')
+  return detector.normalize(input.replace(/[\u00AD\u200C\u200D\u2060]/g, '').replace(/\p{Cf}/gu, ' '))
     .replace(/[Ａ-Ｚａ-ｚ\u{1D400}-\u{1D7FF}]/gu, (letter) => letter.normalize('NFKC')).replace(/ʼ/g, "'");
 }
 
+// The engine loses a minus followed by two spaces, or by the no-break space of a copied page ("40.4168, -  3.7038"), and some words
+// whose accents stand apart from their letters, as in the name of a Mac file.
+const clean = (input) => input.replace(/[ \u00A0\u2007\u202F]+/g, ' ').normalize('NFC');
+
 /** Converts a map link or coordinates. Never throws, never touches the network. */
-export async function convertLocation(input) {
-  const refused = refusalCode(input);
+export async function convertLocation(given) {
+  const refused = refusalCode(given);
   if (refused) return errorResult(refused);
+  const input = clean(given);
+  if (input.length > MAX_INPUT_LENGTH) return errorResult('INPUT_TOO_LONG'); // NFC can write one character as three
   let text = input;
   try {
     const converter = new GPSConverter();

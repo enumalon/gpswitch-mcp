@@ -46,3 +46,16 @@ test('crafted 2,000-character inputs answer in under 1.5 s', async () => {
     assert.ok(performance.now() - t < 1500, input.slice(0, 30));
   }
 });
+
+// Reading the whole text again for each name took 2.7 s here.
+test('hundreds of names after a direction are read in under 1.5 s', async () => {
+  const words = Array.from({ length: 400 }, (_, i) => String.fromCharCode(945 + (i % 24), 945 + Math.floor(i / 24))).join(' ');
+  const input = `lat 48.8584 N, lon ${'2W ab '.repeat(165)}${words}`.slice(0, 2000), t = performance.now();
+  await convertLocation(input);
+  assert.ok(performance.now() - t < 1500);
+});
+
+test('the length limit also holds once the text is normalized', async () => {
+  // NFC writes U+1D164 as three characters: 1,998 become 5,962.
+  assert.equal((await convertLocation(`48.8584, 2.2945 ${'\u{1D164}'.repeat(991)}`)).error, 'INPUT_TOO_LONG');
+});

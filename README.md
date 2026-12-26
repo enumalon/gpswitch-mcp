@@ -22,7 +22,7 @@ Both tools are read-only. Inputs are limited to 2,000 characters; each request t
 
 ### Inputs it reads
 
-- Links from Google Maps (place, search, directions: the destination is kept), Waze, Apple Maps, OpenStreetMap, Bing Maps, HERE, OsmAnd and Yandex Maps. An OpenStreetMap, Bing Maps, HERE or Yandex Maps link that gives the centre of the map is read there, even when it also holds a marker. So is an old Google Maps link with a name (`?q=Eiffel+Tower&ll=...`).
+- Links from Google Maps (place, search, directions: the destination is kept), Waze, Apple Maps, OpenStreetMap, Bing Maps, HERE, OsmAnd and Yandex Maps. An OpenStreetMap, Bing Maps, HERE or Yandex Maps link gives its marker or its arrival; a link that only shows the map gives its centre. An old Google Maps link with a name (`?q=Eiffel+Tower&ll=...`) gives the centre of the map.
 - Coordinates as decimal degrees, DMS, DDM, UTM, MGRS, Plus Code (full codes) and geohash.
 
 Street addresses are not supported: the tool only reads positions that are already in the text, alone or inside a sentence. A bare pair whose first number is above 90 is read as longitude, latitude, and the result says so. Hemispheres can be letters or words, in English, French and about twenty other languages, before or after the numbers, longitude first or latitude first (S33.5 W70.5, 70.5W 33.5S, South 33.5, West 70.5, 34.6037 Sur, 58.3816 Oeste).
@@ -34,6 +34,7 @@ A wrong point is worse than no point. The tool gives a reason, never a guess, wh
 - a Google Maps place, search or directions link gives only the centre of the map, which is not the place;
 - a south or a west is written in the text while the numbers say north or east, even in a name: "South Africa: 33.9249, 18.4241" has lost a sign, "South gate 48.8584, 2.2945" has not, and the tool cannot tell. Check the signs, then send the position alone. A direction from a place, as in "48.8584, 2.2945, west of Paris", is no hemisphere and is left aside;
 - minutes written in the text do not fit the numbers;
+- the numbers are sizes, prices or a single coordinate ("81.5 x 43.3 cm", "48,85"), or a list that puts the longitude first (`coordinates: [2.2945, 48.8584]`, `ST_Point(2.2945, 48.8584)`). A whole GeoJSON point, with its `"type"`, is read;
 - a letter or a word changes the point from one language to another: O is west in French, east in German. The website knows the language of its page, this tool does not: write W or E;
 - other numbers leave a doubt: a time, a door code, a street number. Send the position alone;
 - whole numbers are followed by N, S, E or W without a degree sign: "55 N 100 E" is also a street in Utah. For degrees, write 55° N, 100° E;

@@ -368,11 +368,12 @@ const GeoCodecs = (() => {
     // Ils ne comptent alors qu'avec une autre direction de cette langue : « 139.323 este 48.2808 sur ».
     const HOME = new Map(Object.entries({ sur: ['es', /este/i], sul: ['pt', /[eo]ste/i], bati: ['tr', /kuzey|g[uü]ney/i], vast: ['sv', /nord|syd/i], vest: ['da', /nord|s[yu]d/i], barat: ['id', /utara|selatan/i], zach: ['pl', /p[łl]?[nd]|pó[łl]n|po[łl]ud/i] }));
     const SHORT = /^(?:\p{L}|\p{Script=Latin}{2})$/u; // mais « юг » est un mot entier
+    /** « ouest de Paris », « west of London » ; mais « à l'ouest de Greenwich ». */
+    const isOfPlace = after => /^ (?:d[eiu]|des|del|della|d[oa]|vo[nm]|of|od)(?!\p{L})(?!.{0,20}(?:greenwich|m[eé]ridi| l(?:at|on)))/iu.test(after);
     /** Un mot, une abréviation ou une lettre (« z.B. », « B Blok », « ج ») qui ne suffit pas à dire une direction ; « ouest de Paris » non plus. */
     const isWeak = (word, lang, after = '') => {
         const typed = word.toLowerCase();
-        return HOME.has(typed) ? HOME.get(typed)[0] !== lang : (SHORT.test(typed) && !/^[nsewo]$/.test(typed))
-            || /^ (?:d[eiu]|des|del|della|d[oa]|vo[nm]|of|od)(?!\p{L})(?!.{0,20}(?:greenwich|m[eé]ridi| l(?:at|on)))/iu.test(after);
+        return HOME.has(typed) ? HOME.get(typed)[0] !== lang : (SHORT.test(typed) && !/^[nsewo]$/.test(typed)) || isOfPlace(after);
     };
 
     /** Un mot faible ne compte que si l'autre nombre a sa direction, écrite de la même façon : « 6.2088 LS, 106.8456 BT », « 139.323 este 48.2808 sur 93 ».
@@ -1022,9 +1023,214 @@ const GeoCodecs = (() => {
         return { ...marks, pair, isLone: tokens.filter(t => t.value).length === 2, numbers, first: firstOfTwo(measured, tokens) };
     };
 
+    // Un sud ou un ouest écrit loin de son nombre : « 40.7128, 74.0060 (nord, ouest) », « S latitude and W longitude: 33.4489, 70.6693 ».
+    // Le moteur le perdait et rendait un point au nord ou à l'est : il ne le lit toujours pas, mais ne rend plus ce point.
+
+    // « 33.8688° S », « 33.8688 degrees south », « 33.4489 al sur », « 74.006 à l'ouest » ; « S: 33.8688 », mais pas « Paris (O) 48.8584 ».
+    const AFTER_NUMBER = /\d[^\p{L}\d]{0,6}(?:(?:deg\p{L}{0,8}|gra[du]\p{L}{0,8}|a|al|ao|au|[àa] l|im|to the|both)[^\p{L}\d]{1,3})?$/iu, BEFORE_NUMBER = /^\s?[:=]?\s?[-+]?\d/;
+    // « South Bank », « zachód słońca », « ouest de Paris », « S-Bahn » : un nom ; mais « west of Greenwich », « au sud de l'équateur » disent l'hémisphère.
+    const NAME = /^(?:-| (?!l(?:at|on|ng)|(?:y|e|et|and|und|en) |\p{L}{2,3} (?:the |l')?(?:greenwich|[eéä](?:qu|cu)a[td]|prime|(?:null)?m[eé]rid)))\p{L}/iu;
+    // Des directions que les détecteurs ne lisent pas : « suroeste », « Südhalbkugel », « southern », « SE ».
+    const FAR_WORDS = new Map([['S', 'SE SO austral australe meridional meridionale méridionale южное déli sudică južne'],
+        ['W', 'NW occidental occidentale ocidental западное nyugati vestică zapadne'], ['SW', 'SW']].flatMap(([sign, words]) => words.split(' ').map(word => [word, sign])));
+    const EQUATOR = /^ \p{L}{2,3}(?: |ll')(?:the |l')?(?:greenwich|[eéä](?:qu|cu)a[td]|równik|ekvator|экватор)/iu; // « au sud de l'équateur », « west of Greenwich »
+    const HALF = /^(?:h?[eé]mis(?:ph|f)|halbkugel|półkul|yarı|полушари|الكرة|النصف)/iu;
+
+    /** Ce que dit un mot, seul : une direction (« S », « W », « SW »), un nom d'axe ou « hemisphere » ; rien sinon. */
+    const farSign = (word, lang) => {
+        const read = other => (/^[nsewo]$/i.test(other) ? LETTERS[lang]?.get(other.toLowerCase()) || other.toUpperCase().replace('O', 'W') : signOf(other, lang) || '').replace(/^[°'"]$/, '');
+        const known = HALF.test(word) ? 'hemisphere' : FAR_WORDS.get(word) || FAR_WORDS.get(word.toLowerCase()) || read(word.replace(/^(latitude|longitude)s$/i, '$1'));
+        if (known) return known;
+        const simple = word.replace(/(\p{L}{3})(?:ern|elijke|halbkugel)$|^ال/iu, '$1'), west = simple.replace(/(\p{L}{3})(?:west|ouest|oeste|ovest)$/iu, '$1');
+        return west !== simple ? read(west) + 'W' : simple === word ? '' : read(simple);
+    };
+
+    /** Les mots d'un texte qui disent une direction ou un axe. Après une apostrophe, seuls « à l'ouest » et « l'hémisphère » comptent, pas « Gare de l'Ouest ». */
+    const farWords = (text, lang) => {
+        const seen = new Map(), read = word => seen.get(word) ?? seen.set(word, farSign(word, lang)).get(word);
+        return [...text.matchAll(/[\p{L}\p{M}]+/gu)].map(({ 0: word, index }) => ({ word, start: index, end: index + word.length })).filter(({ word, start, end }) => {
+            const isQuoted = text[start - 1] === "'" && !/[àa] l'$/i.test(text.slice(Math.max(0, start - 4), start)) && !/^h?[eé]mis/i.test(word);
+            return word.length < 15 && text[end] !== "'" && !isQuoted;
+        }).map(item => ({ ...item, sign: read(item.word) })).filter(({ sign }) => sign);
+    };
+
+    /** Cette direction va avec un nombre, ou avec le mot « hémisphère », « latitude » ou « longitude » qui la touche. */
+    const isHemisphere = (text, lang, words, i) => {
+        const { word } = words[i], isTouch = (u, v) => /^[^\p{L}\d]{1,3}$/u.test(text.slice(u.end, v.start));
+        // « S lat », « longitude ouest », « hémisphère sud », mais pas « Hôtel W Latitude : 48.8584 »
+        const isAxisOf = (side, axis) => Boolean(axis) && axis.sign.length > 2 && (axis.sign === 'hemisphere' || (axis.sign === 'lat' ? /[NS]/ : /[EW]/).test(side));
+        // Deux directions côte à côte n'en font qu'une : « 74.006 (north, west) », « 2.2945 (sud-est de Paris) ».
+        const isPair = (u, v) => Boolean(u && v) && /^(?:[NS][EW]|[EW][NS])$/.test(u.sign + v.sign) && isTouch(u, v);
+        const from = isPair(words[i - 1], words[i]) ? i - 1 : i, to = isPair(words[i], words[i + 1]) ? i + 1 : i, first = words[from], last = words[to];
+        const before = words[from - 1], next = words[to + 1], side = words.slice(from, to + 1).map(item => item.sign).join('');
+        const lead = text.slice(Math.max(0, first.start - 24), first.start), after = text.slice(last.end, last.end + 24), isName = NAME.test(after);
+        if (/halbkugel$/i.test(word) || EQUATOR.test(after)) return true; // « auf der Südhalbkugel »
+        if (isAxisOf(side, before) && isTouch(before, first) && !isName) return true; // « hémisphère sud », mais « latitude sur la carte »
+        if (first.word.length > 2 && /\p{L}-$/u.test(lead)) return false; // « Corse-du-Sud », « Rive-Sud »
+        if (isAxisOf(side, next) && text.slice(last.end, next.start) === ' ' && !/^(?:[Ss]u[rl]|[swo])$/.test(last.word)) return true; // « südliche Breite », mais « 30 s lat »
+        // « 30 s », « sur la carte », « B Blok »
+        if (isName || (from === to && !FAR_WORDS.has(word) && (/^[swo]$/.test(word) || isWeak(word, lang)))) return false;
+        // « S: 33.8688 », « (S, O) 22.9519 », mais pas « Parking Ouest : 48.8584 » ni « (sud-ouest) 48.8584 »
+        const isBefore = BEFORE_NUMBER.test(after) || (/[,/;&|]/.test(text.slice(first.end, last.start)) && BEFORE_NUMBER.test(after.replace(/^\)/, '')));
+        return AFTER_NUMBER.test(lead) || (isBefore && !/\p{L} ?$/u.test(lead));
+    };
+
+    /** Un sud ou un ouest est écrit, et le point lu est au nord ou à l'est. Un lien n'est pas concerné, ni un nombre qui touche sa propre
+     *  direction : un autre « Sud » nomme alors un lieu (« Port Sud 43.5 N 3.9 E », « Camping S. 34°01' N 6°50' W »). */
+    const isHemisphereLost = (written, lang, { type, lat, lng }, numbers) => {
+        if (!/^(?:decimal(?!_with_direction)|dms|ddm|hemisphere_words)/.test(type)) return false;
+        const isOwn = (value, plus, minus) => numbers.some(n => Math.abs(n.degrees - value) < 0.002 && [...n.seen].find(sign => sign === plus || sign === minus) === plus);
+        const isOpen = [lat > 0 && !isOwn(lat, 'N', 'S'), lng > 0 && !isOwn(lng, 'E', 'W')];
+        if (!isOpen[0] && !isOpen[1]) return false;
+        // Un accent à part (texte copié d'un Mac) ou un caractère invisible cacherait le mot
+        const text = written.normalize('NFC').replace(/[\u00AD\u200B-\u200F\u2060\uFEFF]/g, '');
+        const words = farWords(text, lang), signs = words.filter((item, i) => item.sign.length < 3 && isHemisphere(text, lang, words, i)).map(item => item.sign).join('');
+        return (isOpen[0] && signs.includes('S')) || (isOpen[1] && signs.includes('W'));
+    };
+
+    // ---------- Une position écrite à part ----------
+
+    // Un nombre de position : trois décimales au moins, ou des degrés et leurs minutes.
+    const PRECISE = /(?:^|[^\d.])\d{1,3}(?:\.\d{3,20}(?!\d|\.\d)|,\d{3,20}(?!\d|[.,]\d)| ?° ?\d{1,2}(?:[.,]\d{1,20})? ?')/;
+    // « 4,5 (2.345) », « 1.250 / 2.345 » : une note, un prix, un nombre d'avis ; trois décimales peuvent être des milliers, sauf avec
+    // un degré (« 37.617° ») ou les noms des deux axes (« Lat 48 51.500 Long 2 17.700 »).
+    const SURE = /(?:^|[^\d.])\d{1,3}(?:\.\d{4,20}(?!\d|\.\d)|,\d{4,20}(?!\d|[.,]\d)|[.,]\d{3} ?°| ?° ?\d{1,2}(?:[.,]\d{1,20})? ?')/;
+    // Du code, un tableau, « x;y », « Rechtswert », Greenwich, l'équateur, « südl. Br. » : l'ordre et le signe des nombres dépendent alors de tout le texte.
+    const WHOLE = /[[\]{}<>\\|\t]|l(?:at|ong)itud|"\s?:|(?:^|[^\p{L}])x(?!\p{L}).{0,40}[^\p{L}]y(?!\p{L})|easting|northing|ab?s?ciss?[ae]|odcięt|rechts(?:wert| ?[,/])|ostwert|m[eé]rid\p{L}+ ?[,/] ?paral|sağa|boy\.|long[is] ?,|xcoord|coordx|geo(?:json|m(?!\p{L}))|wkt|kml|postgis|invers|reversed|greenwich|[eéä](?:qu|cu)a[td]|równik|ekvator|الاستواء|(?:s[uü]d|n[oö]rd|west|[oö]st)l\.|südbreit|(?:^|[^\p{L}])[ns]\. ?br\./iu;
+    // « Coordonnées sud », « GPS West » : la direction parle de la position, pas d'un lieu.
+    const POSITION_WORD = /[ck]oo?rd|kordinat|posi[ctz]|pozy[cs]|konum|gps|إحداثي|موقع/iu;
+    // Un sud, un ouest ou un signe moins, sous une forme que signOf ne connaît pas : « na południu », « Sydney (płd.) », « güneyde », « signe moins ».
+    const FAR_SIDE = /(?:^|[^\p{L}])(?:południ|płd|zachod|ujemn|güney|westl|eksi|n[eé]gati|south(?:er|w)|(?:moins|minus|menos|meno|sth)(?! ?\p{L}))|جنوب|سالب|ناقص|\( ?- ?\)/iu;
+    // « 33.9249, 18.4241⏎South Africa » : un nom, mais d'un pays du sud, alors que le point lu est au nord. « South Korea » n'en est pas un.
+    const SOUTHERN = /(?:^|[^\p{L}])(?:s(?:outh(?:ern)?|ud|üd|ur)|güney|zuid)[- ]?[aáä](?:fri|m[eé]r|ustral)/iu;
+    // « [14:32, 26/12/2026] Marie : 48.8584, 2.2945 » : une ligne copiée de WhatsApp.
+    const CHAT_DATE = /(^|\n)\[(?=[^\]\n]{0,24}\d:\d\d)[\d/.:, \u202Fapm-]{8,30}\] /gi;
+    // « center: [2.2945, 48.8584] », « ST_MakePoint(2.2945, 48.8584) » : du code, dont rien ne dit l'ordre.
+    const CODE = /[[{]|[a-z_]\(/i;
+    // Une paire entière dans une phrase : « Tour Eiffel (48.8584, 2.2945), 75007 Paris », « 24/12/2026 10:30 48.8584,2.2945 ». Ni dans une liste ou un tableau
+    // (« 12, 48.8584, 2.2945, 35 », « Paris,48.8584,2.2945 »), ni après des degrés (« 41 24.2028, 2.1734 »), un nom de fonction (« ST_MakePoint(2.2945, 48.8584) ») ou un tiret collé à un mot.
+    const PAIR = /-?\d{1,3}\.\d{4,20}, ?-?\d{1,3}\.\d{4,20}(?![\d.]| ?[°'"])/;
+    const OPEN = /(?:^|(?:^|\s)\( ?|:|[^\d\s°'",;(][,;]?\s+|\d[:h/-]\d{1,4}[,;]?\s+|(?:^|\D)\d{4,9},?\s+)$/, CLOSED = /^(?!\s*[,;]?\s*-?\d{1,3}(?:[.,]\d+)?\s*(?:[,;]|$))(?:$|[\s)]|[.,;:!](?:\s|$))/;
+
+    // « 1.200 x 0.800 x 1.450 m », « 2,550 m », « 1.2500 % » : une mesure, un prix, un taux. En minuscules : « M : 06… » est un mobile. Pas « 44d54.4203m », des minutes.
+    const SIZED = /(^|[^\d.,d°])\d{1,3}[.,]\d{3,20}(?:(?: ?[xX×*] ?\d{1,3}(?:[.,]\d{1,20})?){2,5}|(?: ?[xX×*] ?\d{1,3}[.,]\d{1,20})? ?(?:[cdkm]?m[²³23]?|[kK][gG]|g|ft|lbs?|[€$£%₺]|zł|DH|° ?[CF]|م|كجم|كغ)(?![\p{L}\d'²³]))/gu;
+    // Largeur et longueur, dans les langues où ce sont aussi les noms des axes : « Breite: 2,550⏎Länge: 12,350 ».
+    const LENGTH = /^(?:breite|länge|szerokość|długość|(?:ال)?(?:عرض|طول)|breedte|lengte)$/iu;
+
+    /** Deux nombres de position au moins : aucune recherche d'adresse ne les comprend, elle rendrait un lieu au hasard. */
+    const isSure = text => SURE.test(text) || [/(?:^|[^\p{L}])lat(?:itud\p{L}*)?(?!\p{L})/iu, /(?:^|[^\p{L}])l(?:ng|ong?(?:itud\p{L}*)?)(?!\p{L})/iu].every(name => name.test(text));
+    const hasTwoNumbers = written => {
+        const text = written.replace(SIZED, '$1 ');
+        return (text.match(new RegExp(PRECISE, 'g')) || []).length > 1 && isSure(text);
+    };
+
+    /** « nº 1.250 e 1.252 », « n. 1.250 e 1.252 », « N.ºs 5.250 o 5.252 » : des numéros de rue, ni nord ni est. */
+    const HOUSE_NUMBER = /(^|[^\p{L}])n(?: ?°|\. ?°?) ?(?:o?s)?\.?(?= ?\d)/giu;
+    const lettersOf = line => line.match(/[\p{L}\p{M}]+/gu) || [];
+
+    // « Longitude et latitude : », « Längen- und Breitengrad: » : un titre qui nomme la longitude d'abord.
+    const LNG_NAME = /(?:^|[^\p{L}])(?:l(?:ng|on(?:g(?:itud\p{L}{0,3})?)?)|länge(?:n|ngrade?)?|długość|boylam\p{L}{0,3}|[وب]?(?:ال)?طول)(?!\p{L})/iu;
+    const LAT_NAME = /(?:^|[^\p{L}])(?:lat(?:itud\p{L}{0,3})?|breite(?:ngrade?)?|szerokość|enlem\p{L}{0,3}|و?(?:ال)?عرض)(?!\p{L})/iu;
+    const LNG_FIRST = `${LNG_NAME.source}\\D{0,40}${LAT_NAME.source}(?!\\D{0,40}${LNG_NAME.source})`, TITLE_ABOVE = new RegExp(`${LNG_FIRST}\\D{0,40}$`, 'iu'), TITLE_BELOW = new RegExp(`^\\D{0,30}${LNG_FIRST}`, 'iu');
+    /** Un tel titre va-t-il avec deux nombres dont le premier est lu comme la latitude ? Non si l'un des deux a son propre nom. */
+    const isLngTitled = (text, lat, lng) => {
+        const written = [...text.matchAll(/\d+(?:[.,]\d+)?/g)].map(({ 0: all, index }) => ({ value: Number(all.replace(',', '.')), start: index, end: index + all.length }));
+        const [u, v] = [lat, lng].map(value => written.find(n => Math.abs(n.value - Math.abs(value)) < 1e-6));
+        if (!u || !v || u.start > v.start || LNG_NAME.test(text.slice(u.end, v.start))) return false;
+        const before = text.slice(Math.max(0, u.start - 120), u.start);
+        return TITLE_ABOVE.test(before) || (!LAT_NAME.test(before) && TITLE_BELOW.test(text.slice(v.end, v.end + 120)));
+    };
+
+    /** Ce que dit un mot de la position : une direction, un axe ou une unité ; « x » et « y » sont des axes. */
+    const markOf = (word, lang) => (/^[nsewo]$/i.test(word) ? word.toUpperCase().replace('O', 'W') : /^[xy]$/i.test(word) ? 'lat' : signOf(word, lang) || '');
+
+    /** Une ligne faite seulement de noms d'axe, de directions, de signes et de petits nombres (« Latitude », « S », « 48 ») : elle va avec la position. Pas une heure ni un téléphone. */
+    const isMark = (line, lang) => {
+        const numbers = line.match(/\d+/g) || [];
+        return lettersOf(line).every(word => markOf(word, lang)) && numbers.length < 4 && numbers.every(n => n.length < 4) && !/^\s*\d{1,2}[:h]\d{2}\s*$/.test(line);
+    };
+
+    /** Un nom ou une direction pour chacun des deux axes : « Lat 48.858, Long 2 ». Ni « x », ni des mesures. */
+    const isNamed = (text, lang) => {
+        const signs = lettersOf(text.replace(HOUSE_NUMBER, '$1')).filter(word => !LENGTH.test(word) && !/^[xy]$/i.test(word)).map(word => markOf(word, lang)), hasAxis = axis => signs.some(sign => axis.test(sign));
+        return hasAxis(/^(?:[NS]|lat)$/) && hasAxis(/^(?:[EW]|lng)$/) && text.replace(SIZED, '') === text;
+    };
+
+    const splitPair = line => {
+        const m = PAIR.exec(line), before = m ? line.slice(0, m.index) : '', after = m ? line.slice(m.index + m[0].length) : '';
+        // « Obelisco - 34.6037, -58.3816 », « GPS : - 33.8688, 151.2093 » ; le vrai signe moins signe toujours
+        const isSign = /\u2212\s*$/.test(before) || (/[-\u2010-\u2015]\s*$/.test(before) && m[0].includes('-')) || /[:=(]\s*[-\u2010-\u2015]\s*$/.test(before);
+        if (!m || !OPEN.test(before) || !CLOSED.test(after) || isSign) return [{ line }];
+        return [{ line: before, isClose: /\p{L}\s+$/u.test(before) }, { line: m[0] }, { line: after, isClose: /^\s+\p{L}/u.test(after) }].filter(piece => /[\p{L}\d]/u.test(piece.line));
+    };
+
+    /** Une ligne parle de la position : elle nomme un axe, un hémisphère ou deux directions (« Longitude, latitude », « S/W »), finit par une lettre de direction
+     *  ou n'a que des abréviations (« ю.ш., з.д. »). La retirer changerait l'ordre ou le signe des nombres. */
+    const isSpoken = (line, lang) => {
+        const signs = farWords(line, lang).map(({ sign }) => sign).join(' '), hasWord = /\d|[\p{L}\p{M}]{3}/u.test(line);
+        return WHOLE.test(line) || /[lh]/.test(signs) || (/[SW]/.test(signs) && POSITION_WORD.test(line)) || (/[NS]/.test(signs) && /[EW]/.test(signs)) || /(?:^|[^\p{L}'])[NSEWO][^\p{L}\d]*$/u.test(line)
+            || (lettersOf(line).length > 0 && (!hasWord || isMark(line, lang)));
+    };
+
+    /** « Sydney South. », « na południu », « 35 m Ouest » : un sud ou un ouest, sur une ligne qui n'est pas une adresse (« 75007 Paris Ouest », « London SW1A 2AA »). */
+    const isFarSide = (written, lang) => {
+        const line = written.replace(/\S+:\/\/\S+/g, ' '); // « https://w3w.co/… » n'a pas de direction
+        const isAddress = /\d{4}|(?:^|[^\p{L}\d])\d[A-Z][A-Z\d](?![\p{L}\d])/u.test(line) || (/\d/.test(line) && lettersOf(line).filter(word => word.length > 2).length > 2);
+        return !isAddress && (FAR_SIDE.test(line) || farWords(line, lang).some(({ word, sign }) => /^[NSEW]*[SW]/.test(sign) && !/^\p{Ll}$/u.test(word)));
+    };
+
+    /** Ce qui suit la position commence-t-il comme une direction ? `name` : « O'Tacos », « N7 », « S-Bahn », « West of London », « Ouest France » sont des noms.
+     *  `doubt` : « W Barcelona », « O 12 rue Lepic », « west end » peuvent aussi finir le nombre d'avant, comme « 74.0060 West New York » sur la même ligne (`isClose`).
+     *  '' s'il ne dit rien d'une direction. */
+    const sideOfLine = ({ line, isClose }, lang) => {
+        const [, word, after] = /^[^\p{L}\p{M}\d]*([\p{L}\p{M}]+)(.*)$/su.exec(line) || [];
+        if (!word || !/^[NSW]$/.test(markOf(word, lang))) return ''; // « E. Leclerc » : à l'est ou non, le point est le même
+        const isName = isWeak(word, lang, after) || (isClose ? /^(?:['&]\p{L}|\d)/u : /^(?:['.&/-]\p{L}|' \p{L}|\d)/u).test(after);
+        return isName ? 'name' : !isClose && word.length > 2 && /^\p{Lu}/u.test(word) && /^ \p{L}{2}/u.test(after) ? 'title' : 'doubt';
+    };
+
+    /** Les mots des lignes `marks` nomment chaque nombre (« Latitude⏎48.8584⏎Longitude⏎2.2945 ») ; un titre (« Lon », « S, W ») dirait autre chose. */
+    const isLabelled = (names, positions) => {
+        const lats = names.flat().filter(sign => /^(?:[NS]|lat)$/.test(sign)).length;
+        return names.every(list => list.length < 2) && (names.flat().length === 0 || (positions === 2 && names.flat().length === 2 * lats));
+    };
+
+    /** Les lignes qui portent la position, et ce que dit la suivante (voir sideOfLine). null si tout le texte va avec elle, ou si le reste en dit l'ordre ou l'hémisphère.
+     *  `alone` : « Longitude : 2.2945⏎Ouest », une direction seule sur sa ligne ; `isHalf` : « 40.7128° N, 74.0060°⏎W New York », l'autre nombre a la sienne ;
+     *  `isSure` : les noms des deux axes ou deux nombres précis, et non une mesure, une note, un prix ou un nombre d'avis ; `isVague` : sans signe ni direction, à côté d'un sud ou d'un ouest ;
+     *  `isSouth`, `isWest` : la position elle-même dit un sud ou un ouest. */
+    const positionPart = (text, lang) => {
+        const pieces = text.replace(CHAT_DATE, '$1').split('\n').flatMap(splitPair).filter(({ line }) => line.trim()), lines = pieces.map(({ line }) => line);
+        const kinds = lines.map(line => (PRECISE.test(line) ? 'position' : isMark(line, lang) ? 'mark' : ''));
+        let from = kinds.indexOf('position'), to = kinds.lastIndexOf('position');
+        if (from < 0 || kinds.slice(from, to).includes('')) return null;
+        while (kinds[from - 1]) from--;
+        while (kinds[to + 1]) to++;
+        const rest = [...lines.slice(0, from), ...lines.slice(to + 1)], part = lines.slice(from, to + 1).join('\n'), isSigned = /(?:^|[^\p{L}\d])[-\u2010-\u2015\u2212] ?\d/u.test(part);
+        const signsOf = kind => lines.slice(from, to + 1).filter((_, i) => kinds[from + i] === kind).map(line => lettersOf(line).map(word => markOf(word, lang)).filter(sign => /^[NSEWl]/.test(sign)));
+        const names = signsOf('mark'), positions = signsOf('position'), hasSide = positions.flat().some(sign => /^[NSEW]$/.test(sign)), [first, second] = names.flat();
+        if (!second && /^[SW]$/.test(first || '') && !isSigned && !hasSide) return { side: 'alone', isLat: first === 'S' };
+        const isDashed = /(?:^|[\s(])[-\u2010-\u2015]\s+\d/.test(part); // « Posición :⏎- 34.6037, - 58.3816 » : un signe ou une puce
+        const axes = positions.map(list => list.filter(sign => /^l/.test(sign)).length), isTitle = axes.length > 1 && Math.max(...axes) > 1; // « (longitude puis latitude) : 2.2945⏎48.8584 »
+        if (!rest.length || isDashed || isTitle || (CODE.test(part) && !Math.max(...axes)) || !isLabelled(names, positions.length) || rest.some(line => isSpoken(line, lang))) return null;
+        const [previous, next] = [pieces[from - 1], pieces[to + 1]].map(piece => piece || { line: '' });
+        const isTouched = previous.isClose && !isSigned && markOf(lettersOf(previous.line).pop(), lang) === 'S'; // « Sydney South 33.8688, 151.2093 »
+        if (isTouched || /(?:^|[^\p{L}])(?:moins|minus|menos|meno)\s*$/iu.test(previous.line)) return null; // « position moins⏎33.8688, 151.2093 »
+        // « 40.7484, -73.9857⏎W 34th St » : qui écrit les signes n'écrit pas les directions. Sur la même ligne, le signe est celui du dernier nombre.
+        const side = sideOfLine(next, lang), isTold = isSigned && (!next.isClose || /[-\u2010-\u2015\u2212] ?[\d.,]+$/.test(part));
+        const isVague = !isSigned && !hasSide && rest.some((line, i) => SOUTHERN.test(line) || ((i !== from || !side) && isFarSide(line, lang))); // la ligne suivante, si `side` la nomme, est déjà jugée
+        const told = lettersOf(part).filter(word => lang !== 'de' || !/^o$/i.test(word)).map(word => markOf(word, lang)); // « O » : Ost en allemand
+        return { text: part, isSouth: told.includes('S'), isWest: told.includes('W'), isVague, isSure: isNamed(part, lang) || hasTwoNumbers(part), side: side && isTold ? 'name' : side, isHalf: !isSigned && hasSide && /^[td]/.test(side) };
+    };
+
     return {
         plainWords,
+        positionPart,
+        isOfPlace,
+        hasTwoNumbers,
+        isHemisphereLost,
         isLatFirst,
+        isLngTitled,
         isStrange,
         isCutPoint,
         utmZone, utmBand, forwardUtm, inverseUtm, formatUtm, utmToLatLng,

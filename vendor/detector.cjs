@@ -76,7 +76,31 @@ class InputDetector {
             const point = this.pointFromPair(input);
             if (point) return { success: true, ...point, type: 'decimal_standard', original: input };
         }
-        return this.detectText(input);
+        const read = this.detectApart(input, this.detectText(input));
+        // « 40.7128°nord 74.006°oest », dans une langue non lue : un message plutôt qu'une recherche d'adresse. Un lien a son propre message.
+        const isLost = read.needsGeocoding && GeoCodecs.hasTwoNumbers(this.characters(input)) && !this.links(input).length;
+        return isLost ? { success: false, error: 'NO_PATTERN_MATCH', type: null, input } : read;
+    }
+
+    /** « 48.8584, 2.2945⏎5 avenue Anatole France, 75007 Paris », « Longitude : 2.2945⏎O'Tacos » : une position écrite à part se lit sans l'adresse, la date
+     *  ou le nom qui l'entoure. Un mot qui peut être sa direction (« W Barcelona », « Ouest » seul sur sa ligne) laisse un doute : un message. */
+    detectApart(input, whole) {
+        const part = GeoCodecs.positionPart(this.characters(input), this.lang), isRead = this.isPoint(whole), refused = { success: false, error: 'NO_PATTERN_MATCH', type: null, input };
+        if (!part || (!isRead && !whole.needsGeocoding && whole.error !== 'NO_PATTERN_MATCH')) return whole;
+        if (part.side === 'alone') return isRead && (part.isLat ? whole.lat : whole.lng) < 0 ? refused : whole;
+        if ((isRead ? !part.side || part.isHalf : !part.isSure) || this.hasSeveralPairs(this.normalize(input))) return whole;
+        if (!isRead && part.isVague) return refused;
+        const point = this.detectText(part.text);
+        if (!this.isPoint(point) || (isRead && point.lat === whole.lat && point.lng === whole.lng)) return whole;
+        const text = this.normalize(part.text), { numbers } = GeoCodecs.plainWords(text, this.lang), isDoubt = part.side === 'doubt' || part.isHalf || this.isOrderUnsure(point, numbers, text);
+        const isSideLost = !isRead && ((part.isSouth && point.lat > 0) || (part.isWest && point.lng > 0)); // « Breite: 33.8688 Süd⏎Länge: 151.2093 »
+        return isDoubt || isSideLost || this.isHemisphereLost(input, point, { numbers }) ? refused : { ...point, original: input };
+    }
+
+    /** « Longitude et latitude : 2.2945 48.8584⏎5 avenue Anatole France » : on écrit ce titre au-dessus des deux ordres, seule une direction trancherait. */
+    isOrderUnsure({ lat, lng }, numbers, text) {
+        const isTold = [lat, lng].some(value => numbers.find(n => this.isNear(n.degrees, value))?.seen);
+        return Math.abs(lng) <= 90 && !isTold && GeoCodecs.isLngTitled(text, lat, lng);
     }
 
     /** Un texte sans lien : ses mots, puis ses nombres ; la lecture est ensuite comparée à celle du texte tel qu'il est écrit. */
@@ -88,14 +112,51 @@ class InputDetector {
         // Deux positions : la première, lue telle qu'elle est écrite, ou rien.
         if (first && this.isPoint(raw) && [raw.lat, raw.lng].every(value => first.some(other => this.isNear(value, other)))) return raw;
         const isSafe = !this.isPoint(result) || (!first && (this.isPoint(raw) ? this.isExplained(result, raw, marks) : this.isWritten(result, marks))
-            && (!this.isPoint(plain) || this.isExplained(result, plain, marks)) && !this.isForeign(result, marks));
+            && (!this.isPoint(plain) || this.isExplained(result, plain, marks)) && !this.isForeign(result, marks) && !this.isMisnamed(result, marks, text) && !this.isHemisphereLost(input, result, marks) && !this.isCutAngle(result, text));
         return isSafe ? result : { success: false, error: 'NO_PATTERN_MATCH', type: null, input };
+    }
+
+    /** « Porte Sud⏎Latitude : 48.8584 » : une ligne qui finit par un lieu se détache de la suivante, « S⏎Latitude : 33.8688 » non. */
+    isHemisphereLost(input, result, { numbers }) {
+        const lines = input.replace(/(\p{L}[^\S\n]{1,9}[\p{L}-]{1,40})[^\S\n]{0,9}\n/gu, '$1 | ');
+        return GeoCodecs.isHemisphereLost(this.normalize(lines), this.lang, result, numbers);
+    }
+
+    /** « 40d 14.169 N, 3d 32.233 W », « N 48 51.8584, E 2.2945 », « lat 48.8584, lon 2 17.7 », « 48° 51' 30.2 N, 12.4964 E » : un axe lu n'est qu'une partie
+     *  de l'angle écrit. « moins 33.8688, 151.2093 » : son signe est un mot. « 12 48.8584 N 2.2945 E » : un numéro devant le point, pas des degrés. */
+    isCutAngle({ lat, lng }, text) {
+        const numbers = [...text.matchAll(/\d+(?:[.,]\d+)?/g)].map(({ 0: all, index }) => ({ value: Number(all.replace(',', '.')), isWhole: /^\d{1,3}$/.test(all), start: index, end: index + all.length }));
+        const isAxis = (n, axis) => Math.abs(n.value - Math.abs(axis)) < 1e-9, before = n => text.slice(Math.max(0, n.start - 24), n.start);
+        // Degrés puis minutes, ou minutes puis secondes : une espace ou leur signe entre les deux
+        const mark = (u, v) => (u && v && u.isWhole && v.value < 60 && !/(?:\d[-/:]|!)$/.test(before(u)) && /^(?: |[do°'] ?| [do°'] ?)$/i.exec(text.slice(u.end, v.start))) || [''];
+        const isNamed = n => /(?:^|[^\p{L}])(?:[nsewo]|l(?:at|on|ng)\p{L}*)[ .:]{0,2}$/iu.test(before(n));
+        const isMinus = n => /(?:^|[^\p{L}])(?:moins|minus|menos|meno) ?$/iu.test(before(n));
+        return [[lat, lng], [lng, lat]].some(([axis, other]) => {
+            const written = numbers.map((n, i) => [numbers[i - 1], n, numbers[i + 1]]).filter(([, n]) => isAxis(n, axis));
+            return written.length > 0 && written.every(([previous, n, next]) => {
+                const lead = mark(previous, n)[0];
+                const isMinute = /°/.test(lead) && /^ ?'/.test(text.slice(n.end)); // « 2° 17.67', 48° 51.504' » : jamais 17.67, 2
+                return isMinute || (axis > 0 && isMinus(n)) || Boolean(mark(n, next)[0] && next.value && !isAxis(next, other)) ||
+                    Boolean(lead && !isAxis(previous, other) && text[n.end] !== '°' && (lead !== ' ' || isNamed(previous)));
+            });
+        });
     }
 
     /** Les deux nombres du point sont suivis de deux mots inconnus : « 33.8568 déli, 151.2153 keleti ». */
     isForeign({ lat, lng }, { numbers }) {
         const [u, v] = [lat, lng].map(value => numbers.find(n => this.isNear(n.degrees, value)));
         return Boolean(u && v) && GeoCodecs.isStrange(u, v);
+    }
+
+    /** « Longitude : 2.2945, 48.8584 » : le premier nombre, lu comme une latitude, suit le nom de l'autre axe. « y/x : 48.8584, 2.2945 », « my_lat, my_lon⏎… » nomment les deux ;
+     *  « Ha Long 20.9101, 107.1839 » et « Pont Long 43.35, -0.37 » sont des lieux. « Longitude et latitude : 2.2945 48.8584 » : l'ordre annoncé n'est pas celui du point lu. */
+    isMisnamed({ lat, lng }, { numbers }, text) {
+        const [u, v] = [lat, lng].map(value => numbers.find(n => this.isNear(n.degrees, value))), names = u ? u.before.filter(({ sign }) => sign.length > 1) : [];
+        if (!v || !names.length || u.start > v.start || names.some(({ sign }) => sign !== 'lng')) return false;
+        const before = text.slice(0, u.start);
+        const isTown = /(?:^|[^\p{L}])(?:H[aạ]|V[iĩ]nh) Long[ :(]*$/iu.test(before) || (/(?:^|[^\p{L}])\p{Lu}\p{L}+ Long \(?$/u.test(before) && !/(?:[ck]oord|posi|gps|point)\p{L}* Long \(?$/iu.test(before));
+        const title = text.slice(0, Math.max(u.start, text.search(/\d{1,3}(?:[.,]\d| ?°)/))); // « Breite und Länge: 52.5200, 13.4050 » ; `u.start` compte les mots remplacés
+        return !isTown && !/(?:^|[^\p{L}])(?:y(?!\p{L})|lat|breite|breedte|szeroko|enlem|широт|و?(?:ال)?عرض)/iu.test(title);
     }
 
     /** Le même nombre, au signe et à l'arrondi près. */
@@ -229,10 +290,16 @@ class InputDetector {
      * Normalisation de l'input
      */
     normalize(input) {
+        const read = this.letterDegrees(this.characters(input));
+        return this.isLiteral ? read.replace(/\s+/g, ' ').trim() : this.dashSigns(read);
+    }
+
+    /** Les caractères d'un texte, dans leur forme simple ; ses lignes et ses tirets ne changent pas. */
+    characters(input) {
         let result = input;
         // Décoder URL encoding complet
         try { result = decodeURIComponent(result); } catch(e) { /* input wasn't URL-encoded */ }
-        const text = result
+        return this.toolNames(result
             // Décoder les entités HTML
             .replace(/&amp;/g, '&')
             .replace(/&lt;/g, '<')
@@ -241,7 +308,7 @@ class InputDetector {
             .replace(/&#39;/g, "'")
             .replace(/&#x2F;/g, '/')
             // Ponctuation et chiffres arabes, persans ou pleine chasse (« ٢٤٫٧١٣٦ », « ３５．６ »)
-            .replace(/[\u060C\uFF0C\u3001\uFF64]/g, ',').replace(/[\u066B\uFF0E]/g, '.').replace(/\uFF1A/g, ':').replace(/\uFF1B/g, ';')
+            .replace(/\u017F/g, 's').replace(/[\u060C\uFF0C\u3001\uFF64]/g, ',').replace(/[\u066B\uFF0E]/g, '.').replace(/\uFF1A/g, ':').replace(/\uFF1B/g, ';')
             .replace(/[\u0660-\u0669\u06F0-\u06F9\uFF10-\uFF19]/g, digit => digit.charCodeAt(0) & 15)
             // Normaliser les caractères Unicode de coordonnées
             .replace(/[\u2032\u2019\u0060\u00B4]/g, "'")  // prime, right single quote, grave, acute → apostrophe
@@ -249,8 +316,28 @@ class InputDetector {
             .replace(/[\u2018]/g, "'")                      // left single quote → apostrophe
             .replace(/[\u201C]/g, '"')                      // left double quote → guillemet
             .replace(/(\d)\s*''/g, '$1"')                    // deux apostrophes après un nombre (30.2'') → secondes
-            .replace(/[\u00B0\u00BA\u02DA]/g, '°');           // º (indicateur ordinal) et ˚ (rond en chef) tapés pour °
-        return this.isLiteral ? text.replace(/\s+/g, ' ').trim() : this.dashSigns(text);
+            .replace(/[\u00B0\u00BA\u02DA]/g, '°')           // º (indicateur ordinal) et ˚ (rond en chef) tapés pour °
+            .replace(/([-\u2212])[\u200B-\u200F\u2060-\u2069\uFEFF]+(?=\d)/g, '$1') // un caractère invisible, venu d'un texte arabe ou hébreu, cacherait le signe
+            // « 2.2945 O'Tacos », « 2.2945 O' Resto » : la lettre commence un nom, mais pas « lat='33.8688 S' lon= », dont l'apostrophe ferme un guillemet, ni « 34.6037 S 58.3816 O' centre »
+            .replace(/(\d ?°?\s+)[NSEWO]'(?=\p{L}{2})(?!l(?:at|on|ng))/giu, '$1').replace(/^((?![^']*\d ?°? ?[NS](?!\p{L}))[^']*\d ?°?\s+)O'(?=\s\p{L}{2})/iu, '$1'));
+    }
+
+    /** Les noms d'axe des outils, dans l'ordre où ils sont écrits : « gps_lon,gps_lat », « POINT_X POINT_Y », « LngLat(2.2945, 48.8584) », « lonlat= », « x_coord ». */
+    toolNames(text) {
+        const axis = '(lat(?:itude)?|lng|lon(?:g(?:itude)?)?|[xy])', prefix = '(?:gps|geo|coords?|point|pos)_';
+        // « LngLat: 13.4050° E - 52.5200° N » : les deux nombres ont leur direction, le nom n'apprend rien
+        const number = '\\d{1,3}(?:[.,]\\d{1,20})?(?: ?°(?: ?\\d{1,2}(?:[.,]\\d{1,20})? ?\'(?: ?\\d{1,2}(?:[.,]\\d{1,20})? ?")?)?)?',
+            told = `[^\\p{L}\\d]{0,9}${number} ?\\p{L}{1,12}[^\\p{L}\\d]{1,9}${number} ?\\p{L}`;
+        return text.replace(new RegExp(`(^|[^\\p{L}])${prefix}${axis}[ \\t,;|/]{1,3}${prefix}${axis}(?![\\p{L}_])`, 'giu'), '$1$2,$3')
+            .replace(new RegExp(`(^|[^\\p{L}])(lat(?:itude)?|lng|lon(?:g(?:itude)?)?)[_+]?(?=(?:lat(?:itude)?|lng|lon(?:g(?:itude)?)?)(?!\\p{L}|${told}))`, 'giu'), '$1$2,')
+            .replace(/(^|[^\p{L}])([xy])_coord(?!\p{L})/giu, '$1$2');
+    }
+
+    /** « 40d 14.169' N, 3d 32.233' W », « 40o 14' N » : un d ou un o tapé pour °, si chaque degré écrit ainsi a ses minutes.
+     *  Sinon, un message : « 48d 51' N, 2d 17 E » se lirait 48.85, 17. Un O majuscule peut être l'ouest. */
+    letterDegrees(text) {
+        const read = text.replace(/(^|[^\d.,!\p{L}])(\d{1,3})(?: ?[dD]|o) ?(?=[0-5]?\d(?:[.,]\d{1,20})? ?')/gu, '$1$2°');
+        return read !== text && /(?:^|[^\d.,!\p{L}])\d{1,3}(?: ?d|o) ?\d/iu.test(read) ? '' : read;
     }
 
     /** Les tirets d'un texte : signe, puce ou séparation. */
@@ -282,7 +369,7 @@ class InputDetector {
             .replace(/(^|[\s\p{Ps}])([\u2013\u2014]{1,2})(?=\d)([^\u2013\u2014]{3,80}[^\s,;:=/|\u2013\u2014])\2(?=[\s\p{Pe}.,;:!?]|$)/gu, '$1$3 $2 ')
             // Un tiret cadratin, ou deux tirets longs, sépare après un mot ou un signe fermant et leur ponctuation : « Tour Eiffel—48.8584, 2.2945 »,
             // « “Eiffel Tower” (Paris)—48.8584, 2.2945 ». Un seul tiret moyen, ou un cadratin après une espace, peut signer : voir isNotPlainDecimal.
-            .replace(/([^\s\d°\p{Ps}\p{M}\p{Cf}"'«*_~.,;:=/|<-][\p{M}\p{Cf}]{0,3}(?: ?["'«*_~.]{1,3})?(?: ?[,;:/|])?|°)(?:\u2014|[\u2013\u2014]{2,})(?=\d)/gu, '$1 ')
+            .replace(/([^\s\d°\p{Ps}\p{M}\p{Cf}"'«*_~.,;:=/|<-][\p{M}\p{Cf}]{0,3}(?: ?["'«*_~.]{1,3})?(?: ?[,;:/|])?|°)(?:\u2014|[\u2013\u2014]{2,99})(?=\d)/gu, '$1 ')
             .replace(/([^\s\d°\p{Ps}\p{M}\p{Cf}"'«*_~.,;:=/|<-][^\s\d,;:=/|]{0,3}) \u2014(?=\d)/gu, '$1\u2013')
             // Un tiret suivi d'une espace est un signe devant les deux nombres (« - 34.6037, - 58.3816 ») ou devant le second seul
             // (« 40.4168, - 3.7038 »). Devant le premier seul, c'est une puce. Après un mot, voir isNotPlainDecimal.
@@ -851,28 +938,37 @@ class InputDetector {
     }
 
     /**
+     * Première position valable d'un lien d'une autre carte. `inverted` : longitude d'abord.
+     * Le repère et l'arrivée d'un itinéraire passent avant le centre de la carte, qui peut être à des kilomètres. Un itinéraire
+     * dont l'arrivée n'est pas lisible n'a pas de point : le centre de sa carte est entre deux villes.
+     */
+    firstPoint(normalized, original, source, patterns) {
+        for (const { regex, name, inverted } of patterns) {
+            const [, a, b] = normalized.match(regex) || [];
+            const lat = parseFloat(inverted ? b : a), lng = parseFloat(inverted ? a : b);
+            if (this.isValidCoordinate(lat, lng)) return { success: true, lat, lng, type: name, confidence: 10, source, original };
+        }
+        return null;
+    }
+
+    /**
      * OpenStreetMap URLs
      */
     detectOpenStreetMap(normalized, original) {
         if (!normalized.includes('openstreetmap') && !normalized.includes('osm.org')) return null;
-
-        const patterns = [
-            { regex: /#map=\d+\/([-\d.]+)\/([-\d.]+)/, name: 'osm_hash' },
+        const place = [
             { regex: /[?&]mlat=([-\d.]+).*[?&]mlon=([-\d.]+)/, name: 'osm_params' },
+            { regex: /[?&]mlon=([-\d.]+).*[?&]mlat=([-\d.]+)/, name: 'osm_params', inverted: true },
+            { regex: /[?&]query=([-\d.]+)[, +]+([-\d.]+)(?=[&#]|$)/, name: 'osm_search' },
+            { regex: /[?&]route=[^&#]*;([-\d.]+),([-\d.]+)(?=[&#]|$)/, name: 'osm_route' }
+        ];
+        const center = [
+            { regex: /#map=\d+\/([-\d.]+)\/([-\d.]+)/, name: 'osm_hash' },
             { regex: /\/([-\d.]+)\/([-\d.]+)(?:\?|$)/, name: 'osm_path' }
         ];
-
-        for (const {regex, name} of patterns) {
-            const match = normalized.match(regex);
-            if (match) {
-                const lat = parseFloat(match[1]);
-                const lng = parseFloat(match[2]);
-                if (this.isValidCoordinate(lat, lng)) {
-                    return { success: true, lat, lng, type: name, confidence: 10, source: 'OpenStreetMap', original };
-                }
-            }
-        }
-        return null;
+        // Une recherche garde la carte d'avant : son centre n'est pas le lieu cherché
+        const isRoute = normalized.includes('/directions') || normalized.includes('/search');
+        return this.firstPoint(normalized, original, 'OpenStreetMap', isRoute ? place : [...place, ...center]);
     }
 
     /**
@@ -880,24 +976,18 @@ class InputDetector {
      */
     detectBingMaps(normalized, original) {
         if (!normalized.includes('bing.com')) return null;
-
-        const patterns = [
-            { regex: /cp=([-\d.]+)~([-\d.]+)/, name: 'bing_cp' },
-            { regex: /pos\.([-\d.]+)_([-\d.]+)/, name: 'bing_pos' },
-            { regex: /point\.([-\d.]+)_([-\d.]+)/, name: 'bing_point' }
+        const place = [
+            { regex: /point\.([-\d.]+)_([-\d.]+)/, name: 'bing_point' },
+            // L'arrivée est la dernière étape : ni le départ ni une étape ne la remplacent
+            { regex: /[?&]rtp=(?:[^&#]*~)?pos\.([-\d.]+)_([-\d.]+)(?![-\d.])[^&#~]*(?=[&#]|$)/, name: 'bing_route' }
         ];
-
-        for (const {regex, name} of patterns) {
-            const match = normalized.match(regex);
-            if (match) {
-                const lat = parseFloat(match[1]);
-                const lng = parseFloat(match[2]);
-                if (this.isValidCoordinate(lat, lng)) {
-                    return { success: true, lat, lng, type: name, confidence: 10, source: 'Bing Maps', original };
-                }
-            }
-        }
-        return null;
+        const center = [
+            { regex: /pos\.([-\d.]+)_([-\d.]+)/, name: 'bing_pos' },
+            { regex: /cp=([-\d.]+)~([-\d.]+)/, name: 'bing_cp' }
+        ];
+        if (!normalized.includes('rtp=')) return this.firstPoint(normalized, original, 'Bing Maps', [...place, ...center]);
+        // Le nom d'une étape peut contenir « & » ou « # » : les retirer tant que le lien est encodé
+        return this.firstPoint(this.normalize(original.replace(/%2[36]/g, ' ')), original, 'Bing Maps', place);
     }
 
     /**
@@ -905,24 +995,15 @@ class InputDetector {
      */
     detectHEREMaps(normalized, original) {
         if (!normalized.includes('here.com') && !normalized.includes('wego.here')) return null;
-
-        const patterns = [
-            { regex: /map=([-\d.]+),([-\d.]+)/, name: 'here_map' },
+        const place = [
             { regex: /\/l\/([-\d.]+),([-\d.]+)/, name: 'here_share' },
+            { regex: /\/directions\/[^?#]*:([-\d.]+),([-\d.]+)(?=[?#]|$)/, name: 'here_route' }
+        ];
+        const center = [
+            { regex: /map=([-\d.]+),([-\d.]+)/, name: 'here_map' },
             { regex: /lat=([-\d.]+).*lon=([-\d.]+)/i, name: 'here_params' }
         ];
-
-        for (const {regex, name} of patterns) {
-            const match = normalized.match(regex);
-            if (match) {
-                const lat = parseFloat(match[1]);
-                const lng = parseFloat(match[2]);
-                if (this.isValidCoordinate(lat, lng)) {
-                    return { success: true, lat, lng, type: name, confidence: 10, source: 'HERE Maps', original };
-                }
-            }
-        }
-        return null;
+        return this.firstPoint(normalized, original, 'HERE Maps', normalized.includes('/directions/') ? place : [...place, ...center]);
     }
 
     /**
@@ -945,28 +1026,16 @@ class InputDetector {
     }
 
     /**
-     * Yandex Maps URLs (attention: ll=lng,lat - ordre inversé)
+     * Yandex Maps URLs (attention: ll=lng,lat - ordre inversé, mais rtext=lat,lng)
      */
     detectYandexMaps(normalized, original) {
         if (!normalized.includes('yandex.')) return null;
-
-        const patterns = [
-            { regex: /ll=([-\d.]+),([-\d.]+)/, name: 'yandex_ll', inverted: true },
-            { regex: /pt=([-\d.]+),([-\d.]+)/, name: 'yandex_pt', inverted: true }
+        const place = [
+            { regex: /(?:[?&]pt|\[point\])=([-\d.]+),([-\d.]+)/, name: 'yandex_pt', inverted: true },
+            { regex: /[?&]rtext=[^&#]*~([-\d.]+),([-\d.]+)(?=[&#]|$)/, name: 'yandex_route' }
         ];
-
-        for (const {regex, name, inverted} of patterns) {
-            const match = normalized.match(regex);
-            if (match) {
-                // Yandex uses lng,lat order
-                const lat = parseFloat(inverted ? match[2] : match[1]);
-                const lng = parseFloat(inverted ? match[1] : match[2]);
-                if (this.isValidCoordinate(lat, lng)) {
-                    return { success: true, lat, lng, type: name, confidence: 10, source: 'Yandex Maps', original };
-                }
-            }
-        }
-        return null;
+        const center = [{ regex: /ll=([-\d.]+),([-\d.]+)/, name: 'yandex_ll', inverted: true }];
+        return this.firstPoint(normalized, original, 'Yandex Maps', normalized.includes('rtext=') ? place : [...place, ...center]);
     }
 
     /**
@@ -1252,6 +1321,7 @@ class InputDetector {
         const match = normalized.match(pattern);
 
         if (!this.isLiteral && match && /^\./.test(match[1]) && /\d$/.test(normalized.slice(0, match.index))) return null; // « 40 .4168 N » : un nombre coupé
+        if (match && this.isStreetGrid(match, normalized)) return null;
         if (match) {
             let lat = Number(match[1]);
             let lng = Number(match[3]);
@@ -1272,6 +1342,18 @@ class InputDetector {
         }
 
         return null;
+    }
+
+    /**
+     * « 55 N 100 E, Logan, UT 84321 » : une adresse dans une ville en quadrillage, cherchée comme une adresse. Des degrés entiers
+     * s'écrivent seuls (« 48N 2E »), avec leur signe (« 48° N, 2° E, Paris »), le nom des axes (« lat 48 N lon 2 E, Paris »), ou devant le lieu avec une
+     * virgule entre eux (« 48 N, 2 E (Paris) »), mais pas « Unit 12 N, 45 E 20th St », ni « 55 N, 100 E (Logan, UT) ».
+     */
+    isStreetGrid({ 0: all, 1: lat, 3: lng, index }, normalized) {
+        if (index === 0 && /[NS] ?,/i.test(all) && /^ ?(?:\([^\d,]*$|$)/.test(normalized.slice(all.length))) return false;
+        if (/[.°]/.test(all) || !/\d/.test(lat + lng) || /l(?:at|ng|on)(?:g?itude)?(?!\p{L})/iu.test(normalized)) return false;
+        const known = /^(?:[nsewo]|gps|wgs|[ck]oord\p{L}*|kordinat\p{L}*|po(?:s|z|si\p{L}+|zy\p{L}+|int|sto)|pun[kt]to?|konum|loc(?:ation)?|et|and|und|at)$/iu;
+        return /\p{L}/u.test(normalized.replace(/\p{L}+/gu, word => (known.test(word) ? '' : word)));
     }
 
     /**
@@ -1516,8 +1598,8 @@ class InputDetector {
 
     /** Découpe en blocs { hemi, nums } (1 à 3 nombres chacun) ; null si un mot est inconnu ou un bloc incomplet. */
     hemisphereBlocks(text) {
-        const WORDS = { n: 'N', nord: 'N', north: 'N', s: 'S', sud: 'S', south: 'S',
-            e: 'E', est: 'E', east: 'E', w: 'W', o: 'W', ouest: 'W', west: 'W' };
+        const WORDS = new Map(Object.entries({ n: 'N', nord: 'N', north: 'N', s: 'S', sud: 'S', south: 'S',
+            e: 'E', est: 'E', east: 'E', w: 'W', o: 'W', ouest: 'W', west: 'W' }));
         const LABELS = ['lat', 'latitude', 'lng', 'lon', 'long', 'longitude', ...(this.isLiteral ? [] : ['de', 'of'])];
         const token = /(\p{L}+)|(\d+(?:\.\d+)?)|[°º'"]|[,;:=\s]+/uy;
         const blocks = [];
@@ -1530,7 +1612,7 @@ class InputDetector {
             if (m[1] !== undefined) {
                 const word = m[1].toLowerCase();
                 if (LABELS.includes(word)) { if (/^l/.test(word) && cur && !this.isLiteral) cur.isNamed = !cur.hemi; continue; }
-                const hemi = WORDS[word];
+                const hemi = WORDS.get(word);
                 if (!hemi) return null;
                 // « Est: 48.137154 nord, 11.576124 » : deux directions pour le même nombre
                 if (!this.isLiteral && cur?.hemi && cur.nums.length && /[\d°'"] ?$/.test(text.slice(0, m.index)) && /^ ?[,;]/.test(text.slice(pos))) return null;
@@ -1677,9 +1759,9 @@ class InputDetector {
     }
 
     /** Si un seul axe porte une direction, rien ne dit que c'en est une : « lon: 2.2945 o sea aquí » (« ou »), « lon: 36.82 W 4 » (une route),
-     *  « lon: 13.4050 West Side » (un lieu). Une lettre seule devant un nom propre en est une : « lon: 3.7038 W Madrid ». */
+     *  « lon: 13.4050 West Side », « 2.2945 ouest de Paris » (un lieu). Une lettre seule devant un nom propre en est une : « lon: 3.7038 W Madrid ». */
     isOtherWord(direction, after, original) {
-        if (/^ \d{1,3}(?![\d.,]| ?\p{L})/u.test(after) || (/^[os]$/.test(direction) && /^(?:\.? \p{Ll}|\. )/u.test(after))) return true; // « s. Plan »
+        if (GeoCodecs.isOfPlace(after) || /^ \d{1,3}(?![\d.,]| ?\p{L})/u.test(after) || (/^[os]$/.test(direction) && /^(?:\.? \p{Ll}|\. )/u.test(after))) return true; // « s. Plan »
         return /^\.? \p{Lu}\p{L}/u.test(after) && !/\d\s?°?\s?[WOS]\s{1,3}\p{Lu}/iu.test(original);
     }
 

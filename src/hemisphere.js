@@ -21,7 +21,7 @@ const WEAK = /^(?:[Ss]u[rl]|[Bb]at[iı]|[Vv][ae]st|[Bb]arat|[Zz]ach|[swo]|S[EO]|
 const PHRASE = /^ (?!l(?:at|on|ng)|(?:y|e|et|and|und|en) )([\p{L}\d])/iu;
 // But not beside another direction: "(n, w)", "nord og vest", "sur este", unless the two are "c'est sur la carte",
 // "Calle Mayor s/n" or "a praça e o museu". Nor as a value: "lon_ref: w".
-const BETWEEN = /^[^\p{L}\d]{1,6}(?:(?!l\P{L})\p{L}{1,3}[^\p{L}\d]{1,3})?$/u;
+const BETWEEN = /^[^\p{L}\d]{1,6}(?:(?!l\P{L})\p{L}{1,5}[^\p{L}\d]{1,3})?$/u;
 const NO_PAIR = /^(?:(?:(?:ou|ov)?est|nord|sud)\P{L}+|[nseo] )su[rl]$|^(?:[ns]\P{L}+[ns]|[ewo]\P{L}+[ewo])$/iu;
 const VALUE = /[:=] ?["']?\p{L}$/u;
 
@@ -109,20 +109,30 @@ function writtenHemispheres(text, isLoose) {
   return new Set(SOUTH_UNIT.test(text) && EAST_OR_WEST_UNIT.test(text) ? [...letters, 'S'] : letters);
 }
 
-export const hasHemisphere = (text) => writtenHemispheres(text, false).size > 0;
-
 // Coordinates read in the text itself, one number at a time. Links are left out, and so are the readings where the engine
 // paired each number with its direction: another "Sud" there names a place ("Port Sud 43.5 N 3.9 E").
-const UNPAIRED = /^(?:decimal(?!_with_direction)|dms|ddm|hemisphere_words)/;
+const UNPAIRED = /^(?:decimal(?!_with_direction)|dms|ddm|hemisphere_words|json)/;
 const SECONDS = /(?<=\d ?)s(?= ?[NSEWOnsewo](?!\p{L}))/gu; // "30 s N"
-// "minus 33.8688, 151.2093", "latitude négative : 33.8688", but "plus ou moins 48.8584", "10 € de moins : 48.8584".
-const MINUS = /(?<!\p{L}|(?<!\p{L})o[ur]? |\/)(?:(?:m[ií]nus|moins|menos|meno|eksi|минус)[^\p{L}\d:]{0,3}|n[eé]gati\p{L}*[^\p{L}\d]{1,3})(\d{1,3}(?:[.,]\d+)?)/giu;
+// "minus 33.8688, 151.2093", "latitude négative : 33.8688", "moins : 33.8688" at the start, but "plus ou moins 48.8584" and
+// "10 € de moins : 48.8584".
+const MINUS = /(?<!\p{L}|(?<!\p{L})o[ur]? |\/)(?:(?:m[ií]nus|moins|menos|meno|eksi|минус)[^\p{L}\d:]{0,3}|(?:(?<=^ ?)(?:m[ií]nus|moins|menos|meno) ?: ?)|n[eé]gati\p{L}*[^\p{L}\d]{1,3})(\d{1,3}(?:[.,]\d+)?)/giu;
+// "(longitude négative)", "negative longitude", "longitude is negative", "negative Breite".
+const NEGATIVE_AXIS = /(?<!\p{L})n[eé]gati\p{L}*[^\p{L}\d]{1,3}(l(?:at|[oä]ng?)|breit)|(?<!\p{L})(l(?:at|[oä]ng?)|breit)\p{L}*[^\p{L}\d]{1,3}(?:(?:is|est|es|ist) )?n[eé]gati/giu;
+// "vĩ độ Nam" (south) and "kinh độ Tây" (west), but not "tọa độ Nam Định", the coordinates of a town.
+const VIETNAMESE_SOUTH = /(?<!\p{L})(?:vĩ(?: độ| tuyến)?:? nam|nam vĩ)(?!\p{L})/iu;
+const VIETNAMESE_WEST = /(?<!\p{L})(?:kinh(?: độ| tuyến)?:? tây|tây kinh)(?!\p{L})/iu;
+// "below the equator", "en dessous de l'équateur", "por debajo del ecuador", "unter dem Äquator".
+const BELOW_EQUATOR = /(?<!\p{L})(?:below|under|sous|dessous|debajo|abaixo|sotto|unter\p{L}*)(?:[ '’]\p{L}{1,4}){0,2}[ '’][eéä](?:qu|cu)a[td]/iu;
+
+// In JSON, "latitudeRef": "S" gives the direction; "long_name": "West End" and the direction of a wind do not.
+const REFERENCE = /["'](?:\w{0,20}(?:(?<!h)ref|hemi\w{0,20})|(?!long_?name)l(?:at|ng|on)\w{0,20}|n_?s|e_?w|north_?south|east_?west)["'] ?: ?["'][^"']{1,20}["']/giu;
 
 /** True when a south, a west or a minus is written in the text and the point read is north or east. */
 export function hemisphereDropped(text, { type, lat, lng }) {
   if (!UNPAIRED.test(type)) return false;
-  if ([...text.matchAll(MINUS)].some(([, number]) => [lat, lng].includes(Number(number.replace(',', '.'))))) return true;
-  const isDecimal = type.startsWith('decimal'), plain = isDecimal ? text : text.replace(SECONDS, '"');
+  if (isNegative(text, { lat, lng })) return true;
+  const isDecimal = type.startsWith('decimal'), isJson = type.startsWith('json');
+  const plain = isJson ? (text.match(REFERENCE) || []).join(' ') : isDecimal ? text : text.replace(SECONDS, '"');
   const anywhere = writtenHemispheres(plain, true);
   // "Camping S. N33°54'10\" W6°53'20\"": a number that has its own north or east keeps it. Decimal numbers read here have none.
   const own = isDecimal ? anywhere : writtenHemispheres(plain, false);
@@ -130,11 +140,27 @@ export function hemisphereDropped(text, { type, lat, lng }) {
   return (south.has('S') && lat > 0) || ((west.has('W') || west.has('O')) && lng > 0);
 }
 
-// "Longitude: 2.1900\nW Barcelona", "Longitude: 3.2247\nWest-Vlaanderen": a direction that begins the next line, before another word, is a name.
-const NEXT_LINE = /(?<![-\u2010-\u2015\u2212\d.,])(\d{1,3}(?:[.,]\d+)?)[ \u00B0]{0,3}\r?\n\s{0,4}([\p{L}\p{M}]{1,14})[ ./:-]{1,3}(?=[\p{L}\d])/gu;
+/** True when the text names a south, a west or a minus beside a number. */
+export const hasHemisphere = (text) => writtenHemispheres(text, false).size > 0 || text.search(MINUS) >= 0;
+
+/** True when the text says south or west without naming the direction. */
+function isNegative(text, { lat, lng }) {
+  if (lat > 0 && (BELOW_EQUATOR.test(text) || VIETNAMESE_SOUTH.test(text))) return true;
+  if (lng > 0 && VIETNAMESE_WEST.test(text)) return true;
+  if ([...text.matchAll(NEGATIVE_AXIS)].some(([, before, after]) => (/^[lb][ar]/i.test(before || after) ? lat : lng) > 0)) return true;
+  return [...text.matchAll(MINUS)].some(([, number]) => [lat, lng].includes(Number(number.replace(',', '.'))));
+}
+
+// "lat 48.8584, lon 2.2945 West entrance": the engine reads -2.2945. When one number alone has a direction and a word follows it on its
+// line, the direction can be the start of a name. "74.0060 W of Greenwich" and "74.0060 W elevation 71" hold none.
+const NAME = /(?<![-\u2010-\u2015\u2212\d.,])(\d{1,3}(?:[.,]\d+)?)[ °]{0,3}(?:\n ?)?([\p{L}\p{M}]{1,14})[ -](?!(?:y|e|et|and|und|en) |(?:(?:of|de) )?(?:greenwich|elev(?:ation)?|alt(?:itude)?|datum|nad|wgs)(?!\p{L}))([\p{L}\p{M}]{2,14})/giu;
+// "74.0060 w lat 40.7128", "74.0060 West longitude" and "74.0060 W North Bergen" hold a direction, "40.7128\nSouth-West gate" a name.
+const isFollowed = (word, next) => /^(?:L|HEMISPHERE)/.test(next) || (next && !/^[NS]$/.test(word));
 export function nameReadAsDirection(input, { type, lat, lng }) {
-  return type === 'decimal_explicit' && [...input.matchAll(NEXT_LINE)].some(([, number, word]) => {
-    const isRead = (value) => value === -Number(number.replace(',', '.')); // the number has no minus, the point has one
-    return (isRead(lat) || isRead(lng)) && /[SWO]/.test(meaningOf(word));
-  });
+  if (type !== 'decimal_explicit') return false;
+  const names = [...input.matchAll(NAME)].filter(([, number, word, next]) => // the number has no minus, the point has one
+    [lat, lng].includes(-Number(number.replace(',', '.'))) && !isFollowed(meaningOf(word), meaningOf(next)));
+  if (!names.length) return false;
+  const written = [...writtenHemispheres(input, false)]; // read once: a text can hold hundreds of names
+  return names.some(([, , word, next]) => written.every((letter) => (meaningOf(word) + meaningOf(next)).includes(letter)));
 }
